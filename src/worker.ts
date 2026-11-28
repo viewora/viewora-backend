@@ -22,6 +22,7 @@ import {
 } from './utils/metrics.js'
 import { expireStaleSubscriptions } from './utils/subscription-expiry.js'
 import { initSentry } from './utils/sentry.js'
+import { analyseMapScene } from './utils/mapIntelligence.js'
 
 dotenv.config()
 void initSentry()
@@ -122,6 +123,35 @@ async function processUploadJob(job: any) {
   if (job.name === SPIN_LOOK_JOB) {
     const finalAttempt = job.attemptsMade + 1 >= (job.opts?.attempts ?? 1)
     await processSpinLook(fastify, redis, job.data as SpinLookJob, finalAttempt)
+    return
+  }
+
+  // A scene is analysed independently so retrying one difficult panorama does
+  // not repeat an entire tour. The result remains private and review-only.
+  if (job.name === 'analyse-map-scene') {
+    const { sceneId, spaceId, runId } = job.data as { sceneId: string; spaceId: string; runId: string }
+    const { data: scene } = await fastify.supabase
+      .from('scenes').select('id, thumbnail_url, status').eq('id', sceneId).eq('space_id', spaceId).maybeSingle()
+    if (!scene || scene.status !== 'ready' || !scene.thumbnail_url) return
+
+    const { data: claimed } = await fastify.supabase.from('scene_map_intelligence')
+      .update({ status: 'processing', error_message: null, updated_at: new Date().toISOString() })
+      .eq('scene_id', sceneId).eq('run_id', runId).select('scene_id').maybeSingle()
+    // A newer request already replaced this job. Never let an older model
+    // response overwrite the editor's latest review run.
+    if (!claimed) return
+    try {
+      const analysis = await analyseMapScene(sceneId, scene.thumbnail_url)
+      await fastify.supabase.from('scene_map_intelligence').update({
+        status: 'ready', review_status: 'pending', reviewed_at: null, analysis, model_version: analysis.model_version, error_message: null, updated_at: new Date().toISOString(),
+      }).eq('scene_id', sceneId).eq('run_id', runId)
+    } catch (err: any) {
+      const message = String(err?.message ?? 'Analysis failed').replace(/\s+/g, ' ').slice(0, 280)
+      await fastify.supabase.from('scene_map_intelligence').update({
+        status: 'failed', error_message: message, updated_at: new Date().toISOString(),
+      }).eq('scene_id', sceneId).eq('run_id', runId)
+      throw err
+    }
     return
   }
 

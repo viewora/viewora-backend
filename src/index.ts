@@ -30,6 +30,7 @@ import scenesRoutes from './routes/scenes.js'
 import hotspotsRoutes from './routes/hotspots.js'
 import aerialRoutes from './routes/aerial.js'
 import floorPlanRoutes from './routes/floorPlans.js'
+import mapIntelligenceRoutes from './routes/mapIntelligence.js'
 import journeyRoutes from './routes/journeys.js'
 import spotlightRoutes from './routes/spotlights.js'
 import vehicleViewRoutes from './routes/vehicleViews.js'
@@ -402,6 +403,7 @@ fastify.register(scenesRoutes)
 fastify.register(hotspotsRoutes)
 fastify.register(aerialRoutes)
 fastify.register(floorPlanRoutes)
+fastify.register(mapIntelligenceRoutes)
 fastify.register(journeyRoutes)
 fastify.register(spotlightRoutes)
 fastify.register(vehicleViewRoutes)

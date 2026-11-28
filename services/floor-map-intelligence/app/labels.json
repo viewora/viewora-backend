@@ -1,0 +1,36 @@
+{
+  "environment": [
+    { "id": "indoor", "prompt": "an indoor room" },
+    { "id": "outdoor", "prompt": "an outdoor area" }
+  ],
+  "rooms": [
+    { "id": "kitchen", "prompt": "a kitchen" },
+    { "id": "living-room", "prompt": "a living room or lounge" },
+    { "id": "bedroom", "prompt": "a bedroom" },
+    { "id": "bathroom", "prompt": "a bathroom" },
+    { "id": "dining", "prompt": "a dining room" },
+    { "id": "lobby", "prompt": "a lobby or reception" },
+    { "id": "corridor", "prompt": "a corridor or hallway" },
+    { "id": "office", "prompt": "an office workspace" },
+    { "id": "meeting-room", "prompt": "a meeting room" },
+    { "id": "retail", "prompt": "a retail shop" },
+    { "id": "restaurant", "prompt": "a restaurant dining area" },
+    { "id": "commercial-kitchen", "prompt": "a commercial kitchen" },
+    { "id": "hotel-room", "prompt": "a hotel room" },
+    { "id": "hospital-room", "prompt": "a hospital room or clinic" },
+    { "id": "classroom", "prompt": "a classroom" },
+    { "id": "warehouse", "prompt": "a warehouse or workshop" },
+    { "id": "outdoor-area", "prompt": "an outdoor courtyard, garden, road, or plot" }
+  ],
+  "venues": [
+    { "id": "home", "prompt": "a home or residential property" },
+    { "id": "hotel", "prompt": "a hotel or accommodation" },
+    { "id": "restaurant", "prompt": "a restaurant or cafe" },
+    { "id": "mall", "prompt": "a shopping mall or retail centre" },
+    { "id": "campus", "prompt": "a school or campus" },
+    { "id": "hospital", "prompt": "a hospital or clinic" },
+    { "id": "office", "prompt": "an office or business premises" },
+    { "id": "farm", "prompt": "a farm or rural property" },
+    { "id": "other", "prompt": "another type of place" }
+  ]
+}
