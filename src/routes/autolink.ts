@@ -584,7 +584,10 @@ export default async function (fastify: FastifyInstance) {
       zones: interiorZones(links),
     })
     return reply.send({
-      suggestions: result.suggestions.map(({ confidence_hint: _c, ...s }) => s),
+      suggestions: result.suggestions.map(({ confidence_hint, ...s }) => ({
+        ...s,
+        confidence: confidence_hint > 1 ? confidence_hint / 100 : confidence_hint,
+      })),
       unpinned:    result.unpinned,
       noDirection: result.noDirection,
       loneFloors:  result.loneFloors,
