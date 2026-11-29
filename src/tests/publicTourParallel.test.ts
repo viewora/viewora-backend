@@ -132,7 +132,7 @@ test('embed poster: serves the cached share image without assembling the tour', 
       : null,
   }
   try {
-    const res = await app.inject({ method: 'GET', url: '/embed/demo-tour/poster.jpg' })
+    const res = await app.inject({ method: 'GET', url: '/embed/demo-tour/poster-v1.jpg' })
     assert.equal(res.statusCode, 200, res.body)
     assert.equal(res.headers['content-type'], 'image/jpeg')
     assert.match(String(res.headers['cache-control']), /s-maxage=86400/)

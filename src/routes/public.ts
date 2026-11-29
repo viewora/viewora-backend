@@ -379,6 +379,7 @@ export default async function publicRoutes(fastify: FastifyInstance) {
   // Cloudflare's default static-file policy treats the response as cacheable.
   fastify.get('/embed/:slug/poster', embedPosterOptions, serveEmbedPoster)
   fastify.get('/embed/:slug/poster.jpg', embedPosterOptions, serveEmbedPoster)
+  fastify.get('/embed/:slug/poster-v1.jpg', embedPosterOptions, serveEmbedPoster)
 
   fastify.get('/p/:slug', {
     config: {
