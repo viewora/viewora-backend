@@ -291,9 +291,10 @@ export default async function publicRoutes(fastify: FastifyInstance) {
   // any HTML. Prefer the share metadata Redis already holds; on a cold tour,
   // use one small property lookup (and only then one first-scene lookup)
   // instead of assembling the complete public-tour payload.
-  fastify.get('/embed/:slug/poster', {
+  const embedPosterOptions = {
     config: { rateLimit: { max: 120, timeWindow: '1 minute', keyGenerator: (request: any) => request.ip } },
-  }, async (req, reply) => {
+  }
+  const serveEmbedPoster = async (req: any, reply: any) => {
     const params = parseWithSchema(reply, tourParamsSchema, (req as any).params)
     if (!params) return
 
@@ -373,7 +374,11 @@ export default async function publicRoutes(fastify: FastifyInstance) {
       fastify.log.warn({ error, slug: params.slug }, 'Embed poster fetch failed')
       return reply.code(502).send({ statusMessage: 'Poster unavailable' })
     }
-  })
+  }
+  // Keep the extensionless route for existing snippets. New embeds use .jpg so
+  // Cloudflare's default static-file policy treats the response as cacheable.
+  fastify.get('/embed/:slug/poster', embedPosterOptions, serveEmbedPoster)
+  fastify.get('/embed/:slug/poster.jpg', embedPosterOptions, serveEmbedPoster)
 
   fastify.get('/p/:slug', {
     config: {
