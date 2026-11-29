@@ -388,7 +388,10 @@ export async function processTileScene(
     if (redis) {
       const { data: prop } = await supabase.from('properties').select('slug').eq('id', spaceId).single()
       if (prop?.slug) {
-        await redis.del(`tour:${prop.slug}`).catch(() => {})
+        await Promise.all([
+          redis.del(`tour:${prop.slug}`).catch(() => {}),
+          redis.del(`tour:assembled:v1:${prop.slug}`).catch(() => {}),
+        ])
       }
     }
     console.log(`[TILE] All tiles ready for scene ${sceneId} (${cols}×${rows})`)

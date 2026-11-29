@@ -75,6 +75,29 @@ test('independent lookups run in parallel, not one after another', async () => {
   await app.close()
 })
 
+test('assembled public tour cache skips every Supabase lookup on a warm request', async () => {
+  const { app, queries } = await buildApp()
+  const store = new Map<string, string>()
+  ;(app as any).redis = {
+    get: async (key: string) => store.get(key) ?? null,
+    setEx: async (key: string, _ttl: number, value: string) => { store.set(key, value) },
+  }
+
+  const cold = await app.inject({ method: 'GET', url: '/p/demo-tour' })
+  assert.equal(cold.statusCode, 200, cold.body)
+  assert.ok(queries.length >= 5, 'the first request assembles the public payload')
+  assert.ok(store.has('tour:assembled:v1:demo-tour'))
+
+  queries.length = 0
+  const warm = await app.inject({ method: 'GET', url: '/p/demo-tour' })
+  assert.equal(warm.statusCode, 200, warm.body)
+  assert.equal(warm.headers['x-cache'], 'ASSEMBLED-HIT')
+  assert.match(String(warm.headers['server-timing']), /assembled-hit/)
+  assert.equal(queries.length, 0, 'a warm assembled payload must not query Supabase')
+  assert.deepEqual(warm.json(), cold.json())
+  await app.close()
+})
+
 test('link preview: loads the tour once, then answers from the cache', async () => {
   const { app } = await buildApp()
   const store = new Map<string, string>()

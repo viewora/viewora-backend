@@ -21,8 +21,8 @@ export async function invalidateTourCache(fastify: FastifyInstance, spaceId: str
       resolvedSlug = space?.slug ?? null
     }
 
-    const keys = [`tour:${spaceId}`]
-    if (resolvedSlug) keys.push(`tour:${resolvedSlug}`)
+    const keys = [`tour:${spaceId}`, `tour:assembled:v1:${spaceId}`]
+    if (resolvedSlug) keys.push(`tour:${resolvedSlug}`, `tour:assembled:v1:${resolvedSlug}`)
     await fastify.redis.del(keys).catch(() => {})
     fastify.log.info({ spaceId, slug: resolvedSlug }, 'Invalidated public tour cache')
   } catch (err: any) {

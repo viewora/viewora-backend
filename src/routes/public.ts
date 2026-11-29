@@ -388,6 +388,26 @@ export default async function publicRoutes(fastify: FastifyInstance) {
     if (!params) return
     fastify.log.info({ slug: params.slug }, 'Public tour request')
     const cacheKey = `tour:${params.slug}`
+    const assembledCacheKey = `tour:assembled:v1:${params.slug}`
+
+    // This is the payload the browser actually consumes, after gallery, owner,
+    // maps, vehicle views and other public extras have been attached. The older
+    // tour:<slug> cache below only skips the base RPC and still leaves several
+    // database round trips on every request.
+    const assembledCached = fastify.redis
+      ? await fastify.redis.get(assembledCacheKey).catch(() => null)
+      : null
+    if (assembledCached) {
+      try {
+        const assembledTour = JSON.parse(assembledCached)
+        reply.header('X-Cache', 'ASSEMBLED-HIT')
+        reply.header('Server-Timing', 'tour-cache;desc="assembled-hit"')
+        return reply.send({ tour: assembledTour })
+      } catch {
+        // A partial or stale Redis write must never make the public tour fail.
+        void fastify.redis?.del(assembledCacheKey).catch(() => {})
+      }
+    }
 
     let data: any
     let cacheStatus: 'HIT' | 'MISS'
@@ -545,9 +565,13 @@ export default async function publicRoutes(fastify: FastifyInstance) {
     // Link-preview details for crawlers (GET /p/:slug/share), refreshed by every visit.
     if (fastify.redis && data.space) {
       void fastify.redis.setEx(shareMetaKey(params.slug), 7 * 86400, JSON.stringify(shareMeta(data, params.slug))).catch(() => {})
+      // Keep the fully assembled view briefly. Mutations clear this key through
+      // invalidateTourCache; the short TTL also bounds profile/entitlement drift.
+      void fastify.redis.setEx(assembledCacheKey, 120, JSON.stringify(data)).catch(() => {})
     }
 
     reply.header('X-Cache', cacheStatus)
+    reply.header('Server-Timing', `tour-cache;desc="assembled-miss", base-cache;desc="${cacheStatus.toLowerCase()}"`)
     return reply.send({ tour: data })
   })
 }

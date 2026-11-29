@@ -73,7 +73,11 @@ export async function processSpinLook(fastify: FastifyInstance, redis: Redis, da
 
     // Buyers see the new look straight away, not after the 1-hour tour cache.
     const { data: space } = await fastify.supabase.from('properties').select('slug').eq('id', data.spaceId).maybeSingle()
-    await redis?.del([`tour:${data.spaceId}`, ...(space?.slug ? [`tour:${space.slug}`] : [])]).catch(() => {})
+    await redis?.del([
+      `tour:${data.spaceId}`,
+      `tour:assembled:v1:${data.spaceId}`,
+      ...(space?.slug ? [`tour:${space.slug}`, `tour:assembled:v1:${space.slug}`] : []),
+    ]).catch(() => {})
     fastify.log.info({ ...data, changed: result.changed }, 'Spin look applied')
   } catch (err: any) {
     fastify.log.error({ ...data, err: err?.message }, 'Spin look failed')
