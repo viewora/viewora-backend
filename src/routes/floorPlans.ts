@@ -52,6 +52,22 @@ const VenuePlace = z.object({
   scene_id: z.string().uuid().optional(),
 })
 
+// A venue diagram is deliberately separate from the routing graph. It gives
+// editors a simple, recognisable site drawing (fence, buildings and named
+// areas) without pretending to be a surveyed aerial map. Routes continue to
+// use nodes/edges above, so the public wayfinding logic stays unchanged.
+const DiagramPoint = z.tuple([frac, frac])
+const VenueDiagramArea = z.object({
+  id: z.string().trim().min(1).max(80).regex(/^[\w.-]+$/),
+  label: shortText(80).optional(),
+  kind: z.enum(['building', 'fence', 'area']).default('area'),
+  points: z.array(DiagramPoint).min(3).max(128),
+})
+const VenueDiagram = z.object({
+  boundary: z.array(DiagramPoint).min(3).max(128).optional(),
+  areas: z.array(VenueDiagramArea).max(200).default([]),
+}).optional()
+
 export const VenueBody = z.object({
   places: z.array(VenuePlace).max(MAX_VENUE_PLACES),
   nodes: z.array(z.tuple([frac, frac])).max(MAX_VENUE_NODES),
@@ -64,6 +80,7 @@ export const VenueBody = z.object({
   // What the venue is: a mall says "Find a shop", everything else "Find a place".
   // Missing = mall (maps made before this existed). Same list as the app's VENUE_KINDS.
   kind: z.enum(['mall', 'restaurant', 'hotel', 'campus', 'hospital', 'events', 'other']).optional(),
+  diagram: VenueDiagram,
 }).superRefine((v, ctx) => {
   const n = v.nodes.length
   if (v.edges.some(e => e[0] >= n || e[1] >= n)) ctx.addIssue({ code: 'custom', message: 'Walkway segment points to a missing point' })

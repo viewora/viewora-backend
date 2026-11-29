@@ -142,6 +142,15 @@ test('venue schema accepts a floor directory with walkways', () => {
   assert.equal(VenueBody.safeParse(VENUE).success, true)
 })
 
+test('venue schema accepts a hand-drawn site diagram and rejects broken areas', () => {
+  const diagram = {
+    boundary: [[0.05, 0.05], [0.95, 0.05], [0.95, 0.95], [0.05, 0.95]],
+    areas: [{ id: 'main-hall', kind: 'building', label: 'Main hall', points: [[0.2, 0.2], [0.7, 0.2], [0.7, 0.6], [0.2, 0.6]] }],
+  }
+  assert.equal(VenueBody.safeParse({ ...VENUE, diagram }).success, true)
+  assert.equal(VenueBody.safeParse({ ...VENUE, diagram: { ...diagram, areas: [{ ...diagram.areas[0], points: [[0.2, 0.2], [0.7, 0.2]] }] } }).success, false)
+})
+
 test('venue schema rejects walkways pointing at missing points', () => {
   assert.equal(VenueBody.safeParse({ ...VENUE, edges: [[0, 7]] }).success, false)
   assert.equal(VenueBody.safeParse({ ...VENUE, links: [{ node: 9, group: 'x' }] }).success, false)
