@@ -11,8 +11,8 @@ const DELAY_MS = 120
 function builder(table: string, log: string[]) {
   const rows: Record<string, any> = {
     property_media: [{ id: 'm1', public_url: 'https://cdn/x.jpg', is_primary: true, sort_order: 1 }],
-    properties: { user_id: 'owner-1', profiles: { id: 'owner-1', full_name: 'Jane Seller' } },
-    scenes: [{ id: 's1', group_name: 'Downstairs', floor_plan_id: 'fp1', plan_x: 1, plan_y: 2, north_offset: 0 }],
+    properties: { id: SPACE_ID, slug: 'demo-tour', title: 'Demo', cover_image_url: 'https://media.viewora.software/cover.jpg', user_id: 'owner-1', profiles: { id: 'owner-1', full_name: 'Jane Seller' } },
+    scenes: [{ id: 's1', thumbnail_url: 'https://cdn/scene.jpg', group_name: 'Downstairs', floor_plan_id: 'fp1', plan_x: 1, plan_y: 2, north_offset: 0 }],
   }
   const settle = () => {
     log.push(table)
@@ -94,4 +94,48 @@ test('link preview: loads the tour once, then answers from the cache', async () 
   const second = await app.inject({ method: 'GET', url: '/p/demo-tour/share' })
   assert.equal(second.json().title, 'Cached')
   await app.close()
+})
+
+test('embed poster: serves the cached share image without assembling the tour', async () => {
+  const { app, queries } = await buildApp()
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (input) => {
+    assert.equal(String(input), 'https://media.viewora.software/og/demo.jpg')
+    return new Response(Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]), { headers: { 'content-type': 'image/jpeg' } })
+  }
+  ;(app as any).redis = {
+    get: async (key: string) => key === 'share:demo-tour'
+      ? JSON.stringify({ image: { url: 'https://media.viewora.software/og/demo.jpg' } })
+      : null,
+  }
+  try {
+    const res = await app.inject({ method: 'GET', url: '/embed/demo-tour/poster' })
+    assert.equal(res.statusCode, 200, res.body)
+    assert.equal(res.headers['content-type'], 'image/jpeg')
+    assert.match(String(res.headers['cache-control']), /s-maxage=86400/)
+    assert.deepEqual(res.rawPayload, Buffer.from([0xff, 0xd8, 0xff, 0xd9]))
+    assert.equal(queries.length, 0, 'a warm poster must not query Supabase')
+  } finally {
+    globalThis.fetch = originalFetch
+    await app.close()
+  }
+})
+
+test('embed poster: a cold cache uses the published tour cover', async () => {
+  const { app, queries } = await buildApp()
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (input) => {
+    assert.equal(String(input), 'https://media.viewora.software/cover.jpg')
+    return new Response(Uint8Array.from([1, 2, 3]), { headers: { 'content-type': 'image/webp' } })
+  }
+  try {
+    const res = await app.inject({ method: 'GET', url: '/embed/demo-tour/poster' })
+    assert.equal(res.statusCode, 200, res.body)
+    assert.equal(res.headers['content-type'], 'image/webp')
+    assert.deepEqual(res.rawPayload, Buffer.from([1, 2, 3]))
+    assert.deepEqual(queries, ['properties'])
+  } finally {
+    globalThis.fetch = originalFetch
+    await app.close()
+  }
 })

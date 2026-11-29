@@ -286,6 +286,95 @@ export default async function publicRoutes(fastify: FastifyInstance) {
     return reply.send(meta)
   })
 
+  // ── EMBED POSTER ────────────────────────────────────────────
+  // A host website can paint this image before the tour iframe has returned
+  // any HTML. Prefer the share metadata Redis already holds; on a cold tour,
+  // use one small property lookup (and only then one first-scene lookup)
+  // instead of assembling the complete public-tour payload.
+  fastify.get('/embed/:slug/poster', {
+    config: { rateLimit: { max: 120, timeWindow: '1 minute', keyGenerator: (request: any) => request.ip } },
+  }, async (req, reply) => {
+    const params = parseWithSchema(reply, tourParamsSchema, (req as any).params)
+    if (!params) return
+
+    let posterUrl = ''
+    const cached = fastify.redis ? await fastify.redis.get(shareMetaKey(params.slug)).catch(() => null) : null
+    if (cached) {
+      try {
+        const meta = JSON.parse(cached) as ShareMeta
+        posterUrl = typeof meta.image?.url === 'string' ? meta.image.url : ''
+      } catch { /* a bad cache entry falls through to the source rows */ }
+    }
+
+    if (!posterUrl) {
+      const { data: space, error } = await fastify.supabase
+        .from('properties')
+        .select('id, cover_image_url')
+        .eq('slug', params.slug)
+        .eq('is_published', true)
+        .eq('visibility', 'public')
+        .maybeSingle()
+
+      if (error) {
+        fastify.log.error({ error, slug: params.slug }, 'Embed poster lookup failed')
+        return reply.code(500).send({ statusMessage: 'Poster unavailable' })
+      }
+      if (!space) return reply.code(404).send({ statusMessage: 'Tour not found' })
+
+      posterUrl = typeof (space as any).cover_image_url === 'string' ? (space as any).cover_image_url : ''
+      if (!posterUrl) {
+        const { data: firstScene } = await fastify.supabase
+          .from('scenes')
+          .select('thumbnail_url')
+          .eq('space_id', (space as any).id)
+          .not('thumbnail_url', 'is', null)
+          .order('order_index', { ascending: true })
+          .limit(1)
+          .maybeSingle()
+        posterUrl = typeof (firstScene as any)?.thumbnail_url === 'string' ? (firstScene as any).thumbnail_url : ''
+      }
+    }
+
+    let poster: URL
+    try {
+      poster = new URL(posterUrl)
+    } catch {
+      return reply.code(404).send({ statusMessage: 'Poster unavailable' })
+    }
+
+    // Proxy only Viewora-controlled media hosts. Besides avoiding third-party
+    // hotlink failures, the allowlist keeps this route from becoming an SSRF
+    // proxy if an old property row contains an arbitrary URL.
+    const host = poster.hostname.toLowerCase()
+    const safeHost = host === 'media.viewora.software'
+      || host.endsWith('.r2.dev')
+      || host.endsWith('.supabase.co')
+    if (poster.protocol !== 'https:' || !safeHost) {
+      return reply.code(404).send({ statusMessage: 'Poster unavailable' })
+    }
+
+    try {
+      const image = await fetch(poster, { redirect: 'error' })
+      const contentType = image.headers.get('content-type') || ''
+      const mediaType = contentType.split(';', 1)[0].trim().toLowerCase()
+      const safeType = ['image/jpeg', 'image/png', 'image/webp', 'image/avif', 'image/gif'].includes(mediaType)
+      const advertisedSize = Number(image.headers.get('content-length') || 0)
+      if (!image.ok || !safeType || advertisedSize > 10_000_000) {
+        return reply.code(502).send({ statusMessage: 'Poster unavailable' })
+      }
+      const body = Buffer.from(await image.arrayBuffer())
+      if (body.length > 10_000_000) return reply.code(502).send({ statusMessage: 'Poster unavailable' })
+
+      reply.header('Content-Type', contentType)
+      reply.header('Content-Length', String(body.length))
+      reply.header('Cache-Control', 'public, max-age=300, s-maxage=86400, stale-while-revalidate=604800')
+      return reply.send(body)
+    } catch (error) {
+      fastify.log.warn({ error, slug: params.slug }, 'Embed poster fetch failed')
+      return reply.code(502).send({ statusMessage: 'Poster unavailable' })
+    }
+  })
+
   fastify.get('/p/:slug', {
     config: {
       rateLimit: {
