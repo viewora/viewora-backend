@@ -159,6 +159,11 @@ async function processUploadJob(job: any) {
   // floor). Jobs already sitting in the queue are acknowledged and dropped.
   if (job.name === 'generate-floor-plan') return
 
+  // Cleanup moved from BullMQ repeatables to setInterval tasks in the API
+  // (utils/cleanup-scheduler.ts). Old schedulers left in Redis still fire
+  // 'cleanup-cleanup-*' jobs; acknowledge them so they stop landing in Failed.
+  if (typeof job.name === 'string' && job.name.startsWith('cleanup-')) return
+
   if (job.name !== 'process-media') {
     throw new Error(`Unknown job type '${job.name}' — add a handler in worker.ts`)
   }
@@ -262,6 +267,16 @@ await metricsQueue.add('expire-subscriptions', {} as any, {
   repeat: { pattern: '5 0 * * *' }, // 00:05 UTC daily
   jobId: 'expire-subscriptions-cron',
 })
+
+// Remove the legacy cleanup schedulers (see the 'cleanup-' guard above) so they
+// stop creating jobs at all. Safe to run on every boot.
+try {
+  const legacy = (await metricsQueue.getRepeatableJobs()).filter(r => r.name.startsWith('cleanup-'))
+  for (const r of legacy) await metricsQueue.removeRepeatableByKey(r.key)
+  if (legacy.length) fastify.log.info({ removed: legacy.map(r => r.name) }, 'Removed legacy cleanup schedulers')
+} catch (err: any) {
+  fastify.log.warn({ error: err?.message }, 'Could not remove legacy cleanup schedulers')
+}
 
 // One-off backfill: with RETILE_ON_BOOT=true, queue every scene still on the old
 // full-res grid (see utils/retile.ts). Idempotent, so leaving the flag on across
