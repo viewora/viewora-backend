@@ -1,0 +1,33 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import { HotspotContentSchema } from '../routes/hotspots.js'
+
+const tri = [{ yaw: 0, pitch: 0 }, { yaw: 0.2, pitch: 0 }, { yaw: 0.1, pitch: -0.2 }]
+
+test('a highlight keeps its outline, display, view and facts', () => {
+  const r = HotspotContentSchema.safeParse({
+    kind: 'object', points: tri, text: 'Seats twelve', display: 'focus', tag: 'Seating', ask: false,
+    view: { yaw: 0.1, pitch: -0.1, zoom: 55 }, facts: [{ label: 'Capacity', value: '12 people' }],
+  })
+  assert.ok(r.success)
+  assert.equal(r.data.display, 'focus')
+  assert.equal(r.data.facts?.[0]?.value, '12 people')
+})
+
+test('a highlight needs 3 points', () => {
+  assert.equal(HotspotContentSchema.safeParse({ kind: 'area', points: tri.slice(0, 2) }).success, false)
+  assert.equal(HotspotContentSchema.safeParse({ kind: 'area' }).success, false)
+})
+
+test('highlight fields are checked', () => {
+  assert.equal(HotspotContentSchema.safeParse({ kind: 'object', points: tri, display: 'glow' }).success, false)
+  assert.equal(HotspotContentSchema.safeParse({ kind: 'object', points: tri, view: { yaw: 0, pitch: 0, zoom: 300 } }).success, false)
+  assert.equal(HotspotContentSchema.safeParse({ kind: 'object', points: tri, facts: [{ label: ' ', value: 'x' }] }).success, false)
+  assert.equal(HotspotContentSchema.safeParse({ kind: 'object', points: tri, facts: Array(9).fill({ label: 'a', value: 'b' }) }).success, false)
+})
+
+test('land kinds are unchanged', () => {
+  assert.ok(HotspotContentSchema.safeParse({ kind: 'beacon' }).success)
+  assert.equal(HotspotContentSchema.safeParse({ kind: 'plot', points: tri.slice(0, 2) }).success, false)
+})

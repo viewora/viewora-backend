@@ -23,7 +23,10 @@ const sphericalPoint = z.object({ yaw: z.number(), pitch: z.number() })
 // Shared by create + update. Land listings reuse the `info` hotspot type and
 // put their shape in `content.kind`, so no DB constraint or RPC change is
 // needed — get_tour_data() already passes `content` through untouched.
-const HotspotContentSchema = z.object({
+const shortText = (max: number) => z.string().trim().min(1).max(max)
+
+// Exported for tests (src/tests/hotspotContent.test.ts).
+export const HotspotContentSchema = z.object({
   text: z.string().max(500).optional(),
   image_url: safeUrl.optional(),
   url: linkUrl.optional(),
@@ -39,15 +42,28 @@ const HotspotContentSchema = z.object({
   // showroom) instead of a floor chevron; the viewer offers a way back out.
   link_style: z.enum(['interior']).optional(),
   // ── Land ──
-  // zone = estate/phase outline; road may carry a 2+ point path drawn as a ground arrow
-  kind: z.enum(['plot', 'beacon', 'road', 'zone']).optional(),
+  // zone = estate/phase outline; road may carry a 2+ point path drawn as a ground arrow.
+  // ── Highlights ── object / area: an outlined thing in the scene that opens
+  // as a spotlight (tag, panel, Ask about this, Focus). Same `points`.
+  kind: z.enum(['plot', 'beacon', 'road', 'zone', 'object', 'area']).optional(),
   points: z.array(sphericalPoint).min(2).max(64).optional(),
   arrow_width: z.number().min(0.1).max(5).optional(),
   plot_status: z.enum(['available', 'reserved', 'sold']).optional(),
   plot_price: z.string().max(40).optional(),
   plot_size: z.string().max(40).optional(),
-}).refine(c => (c.kind !== 'plot' && c.kind !== 'zone') || (c.points?.length ?? 0) >= 3, {
-  message: 'A plot or estate outline needs at least 3 boundary points',
+  // Highlights only (ignored for other kinds).
+  /** tag: a labelled tag on it; outline: the shape always shows too; focus: dims the rest when open. */
+  display: z.enum(['tag', 'outline', 'focus']).optional(),
+  /** Short word over the title in the panel, e.g. "Seating". */
+  tag: z.string().max(30).optional(),
+  /** False hides "Ask about this" for this highlight. */
+  ask: z.boolean().optional(),
+  /** Where the camera lands when it opens (radians; zoom 0-100). */
+  view: z.object({ yaw: z.number(), pitch: z.number(), zoom: z.number().min(0).max(100) }).optional(),
+  /** Owner-typed rows, e.g. Capacity | 6 cars. */
+  facts: z.array(z.object({ label: shortText(40), value: shortText(60) })).max(8).optional(),
+}).refine(c => (c.kind !== 'plot' && c.kind !== 'zone' && c.kind !== 'object' && c.kind !== 'area') || (c.points?.length ?? 0) >= 3, {
+  message: 'A plot, estate outline or highlight needs at least 3 points',
   path: ['points'],
 })
 
