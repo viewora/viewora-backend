@@ -18,6 +18,22 @@ const BATCH            = 10
 const MAX_WIDTH        = 12288
 const MAX_HEIGHT       = 6144
 
+// Each tile is lossy-encoded exactly once, straight from a lossless intermediate.
+// The old chain (JPEG 95 → JPEG 95 → WebP 88, and JPEG 88 → WebP 85 for the
+// medium set) re-compressed every pixel 2–3 times, softening detail and colour.
+// smartSubsample keeps red/blue edges (signage, painted lines) from bleeding.
+// Medium stays at q85: phones on mobile data load the whole set (+9% vs the old
+// chain on an X4 72 MP photo; q90 was +49%). Full-res tiles load only on
+// desktop, and only the ones on screen.
+export const FULL_TILE_WEBP   = { quality: 90, effort: 4, smartSubsample: true } as const
+export const MEDIUM_TILE_WEBP = { quality: 85, effort: 4, smartSubsample: true } as const
+// Light unsharp mask after the Lanczos downscale to 4096: the medium set is what
+// phones and the zoomed-out view show, and downscaling softens fine edges.
+export const MEDIUM_SHARPEN   = { sigma: 0.6, m1: 0.5, m2: 1.5 } as const
+// Lossless, tiled TIFF intermediate: random access for the per-tile extracts and
+// no generation loss. Metadata (EXIF/GPS) is dropped because sharp omits it by default.
+const LOSSLESS = { compression: 'lzw', predictor: 'horizontal', tile: true, tileWidth: 512, tileHeight: 512 } as const
+
 function nextPowerOfTwo(n: number): number {
   if (n <= 1) return 1
   return Math.pow(2, Math.ceil(Math.log2(n)))
@@ -58,9 +74,8 @@ export async function processTileScene(
   const sceneKey = `spaces/${spaceId}/scenes/${sceneId}${variant ? `/v/${variant}` : ''}`
   const tempDir       = path.join(TEMP_DIR, sceneId)
   const inputPath     = path.join(tempDir, 'input.jpg')
-  const cleanPath     = path.join(tempDir, 'input.clean.jpg')
-  const processedPath = path.join(tempDir, 'input.processed.jpg')
-  const mediumPath    = path.join(tempDir, 'input.medium.jpg')
+  const processedPath = path.join(tempDir, 'input.processed.tif')
+  const mediumPath    = path.join(tempDir, 'input.medium.tif')
   const thumbPath     = path.join(tempDir, 'thumbnail.jpg')
 
   const bucket  = process.env.R2_BUCKET_NAME!
@@ -102,21 +117,15 @@ export async function processTileScene(
     const capturedAt = rawMeta.exif ? parseExifCaptureDate(rawMeta.exif) : null
     if (capturedAt) console.log(`[TILE] Capture date from EXIF: ${capturedAt.toISOString()}`)
 
-    // 3. Strip EXIF/GPS metadata (writes clean file, same quality)
-    console.log(`[TILE] >>> STEP 4: Stripping metadata...`);
+    // 3. Strip EXIF/GPS metadata and apply a very light saturation lift, in one
+    // lossless pass. Insta360 JPEGs are already display-calibrated; gamma
+    // correction hurts sharpness.
+    console.log(`[TILE] >>> STEP 4: Stripping metadata + tone-mapping (lossless)...`);
     await sharp(inputPath)
-      .jpeg({ quality: 95 })
-      .toFile(cleanPath)
-    console.log(`[TILE] >>> STEP 5: Metadata stripped`);
-
-    // 3b. Subtle tone-mapping — very light saturation lift only.
-    // Insta360 JPEGs are already display-calibrated; gamma correction hurts sharpness.
-    console.log(`[TILE] >>> STEP 5b: Applying tone-mapping...`);
-    await sharp(cleanPath)
       .modulate({ saturation: 1.04 })
-      .jpeg({ quality: 95 })
+      .tiff(LOSSLESS)
       .toFile(processedPath)
-    console.log(`[TILE] >>> STEP 5c: Tone-mapping complete`);
+    console.log(`[TILE] >>> STEP 5: Processed image ready`);
 
     // 3c. Thumbnail 2048×1024 — used as PSV baseUrl (visible during tile loading)
     console.log(`[TILE] >>> STEP 6: Generating thumbnail...`);
@@ -207,7 +216,7 @@ export async function processTileScene(
           const buf = await image
             .clone()
             .extract({ left, top, width: w, height: h })
-            .webp({ quality: 88, effort: 4 })
+            .webp(FULL_TILE_WEBP)
             .toBuffer()
           // Retry up to 3 times with exponential backoff so a single R2 blip
           // doesn't force a full re-tile of all 72+ tiles.
@@ -244,8 +253,9 @@ export async function processTileScene(
     const mMaxW = Math.min(imgW, MEDIUM_MAX_WIDTH)
     const mMaxH = Math.min(imgH, MEDIUM_MAX_HEIGHT)
     await sharp(processedPath)
-      .resize(mMaxW, mMaxH, { fit: 'fill', withoutEnlargement: true })
-      .jpeg({ quality: 88, progressive: true })
+      .resize(mMaxW, mMaxH, { fit: 'fill', withoutEnlargement: true, kernel: 'lanczos3' })
+      .sharpen(MEDIUM_SHARPEN)
+      .tiff(LOSSLESS)
       .toFile(mediumPath)
 
     const mediumMeta = await sharp(mediumPath).metadata()
@@ -269,7 +279,7 @@ export async function processTileScene(
           const buf = await mediumImage
             .clone()
             .extract({ left, top, width: w, height: h })
-            .webp({ quality: 85, effort: 4 })
+            .webp(MEDIUM_TILE_WEBP)
             .toBuffer()
           let lastErr: unknown
           for (let attempt = 0; attempt < 3; attempt++) {
