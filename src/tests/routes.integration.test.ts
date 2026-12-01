@@ -160,6 +160,22 @@ test('upload complete is idempotent for same object key', async () => {
         }
       }
 
+      // No subscription row, so the route falls back to the Free plan's limits.
+      if (table === 'plans') {
+        return {
+          select() {
+            return this
+          },
+          eq() {
+            return this
+          },
+          single: async () => ({
+            data: { slug: 'free', name: 'Free', max_active_properties: 1, max_storage_bytes: 1_000_000_000, max_upload_bytes: 262_144_000 },
+            error: null,
+          }),
+        }
+      }
+
       return {
         select() {
           return this
@@ -227,7 +243,11 @@ test('lead submit sanitizes html in text fields', async () => {
         order() {
           return this
         },
-        single: async () => ({ data: null, error: null }),
+        // The route checks the tour is published and accepts leads before saving.
+        // user_id is null so the plan check and owner email are skipped.
+        single: async () => table === 'properties'
+          ? { data: { id: '11111111-1111-4111-8111-111111111111', is_published: true, lead_form_enabled: true, user_id: null }, error: null }
+          : { data: null, error: null },
       }
     },
     rpc: async () => ({ data: null, error: null }),
