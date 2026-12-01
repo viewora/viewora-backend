@@ -37,9 +37,11 @@ export interface RetileResult {
 export async function queueRetileScenes(
   supabase: SupabaseClient,
   queue: Queue,
-  opts: { limit?: number; dryRun?: boolean } = {},
+  opts: { limit?: number; dryRun?: boolean; spaceId?: string } = {},
 ): Promise<RetileResult> {
   const limit = opts.limit ?? Infinity
+  // spaceId: re-tile every tiled scene of one tour whatever its grid, e.g. to
+  // pick up a change in how tiles are encoded.
   // The grid check needs width/height, so it runs here rather than in the query;
   // page through every tiled scene and keep the old-grid ones.
   const old: SceneRow[] = []
@@ -49,10 +51,12 @@ export async function queueRetileScenes(
       .select('id, space_id, raw_image_url, width, height, tile_cols, tile_rows')
       .eq('tiles_ready', true)
       .not('raw_image_url', 'is', null)
+      .match(opts.spaceId ? { space_id: opts.spaceId } : {})
       .order('created_at', { ascending: true })
       .range(from, from + PAGE - 1)
     if (error) throw error
-    old.push(...((data ?? []) as SceneRow[]).filter(isOldGrid))
+    const rows = (data ?? []) as SceneRow[]
+    old.push(...(opts.spaceId ? rows : rows.filter(isOldGrid)))
     if (!data || data.length < PAGE) break
   }
   const matching = old.length

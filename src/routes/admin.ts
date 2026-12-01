@@ -695,17 +695,21 @@ export default async function (fastify: FastifyInstance) {
   // See utils/retile.ts. The worker can also run this on boot (RETILE_ON_BOOT).
   //   ?dryRun=true  → only count/list what would be queued
   //   ?limit=N      → batch size (default 100, max 1000); safe to run again
+  //   ?spaceId=uuid → every tiled scene of that tour, whatever its grid
   fastify.post('/scenes/retile', async (request, reply) => {
     try {
-      const { dryRun, limit } = request.query as { dryRun?: string; limit?: string }
+      const { dryRun, limit, spaceId } = request.query as { dryRun?: string; limit?: string; spaceId?: string }
       const limitNum = Math.min(Math.max(parseInt(limit || '100', 10) || 100, 1), 1000)
+      if (spaceId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(spaceId)) {
+        return reply.code(400).send({ statusMessage: 'spaceId must be a UUID' })
+      }
 
-      const result = await queueRetileScenes(fastify.supabase, getQueue(), { limit: limitNum, dryRun: dryRun === 'true' })
+      const result = await queueRetileScenes(fastify.supabase, getQueue(), { limit: limitNum, dryRun: dryRun === 'true', spaceId })
       if (dryRun === 'true') {
         return reply.send({ success: true, data: { matching: result.matching, batch: result.sceneIds } })
       }
 
-      await auditLog(fastify, request, 'retile_scenes', 'scene', 'batch', { queued: result.queued, matching: result.matching })
+      await auditLog(fastify, request, 'retile_scenes', 'scene', spaceId ?? 'batch', { queued: result.queued, matching: result.matching })
       return reply.send({ success: true, data: { queued: result.queued, matching: result.matching, remaining: Math.max(result.matching - result.queued, 0) } })
     } catch (error: any) {
       fastify.log.error(error)
