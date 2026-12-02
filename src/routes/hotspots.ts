@@ -41,6 +41,9 @@ export const HotspotContentSchema = z.object({
   // scene_link drawn as a "See interior" badge on an object (a car in a
   // showroom) instead of a floor chevron; the viewer offers a way back out.
   link_style: z.enum(['interior']).optional(),
+  // scene_link colour: a named swatch (the app maps it to its fill + ink),
+  // so a hotspot can't carry arbitrary CSS into the viewer.
+  nav_color: z.enum(['red', 'white', 'charcoal', 'blue', 'green', 'amber']).optional(),
   // ── Land ──
   // zone = estate/phase outline; road may carry a 2+ point path drawn as a ground arrow.
   // ── Highlights ── object / area: an outlined thing in the scene that opens

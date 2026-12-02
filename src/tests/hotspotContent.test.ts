@@ -31,3 +31,11 @@ test('land kinds are unchanged', () => {
   assert.ok(HotspotContentSchema.safeParse({ kind: 'beacon' }).success)
   assert.equal(HotspotContentSchema.safeParse({ kind: 'plot', points: tri.slice(0, 2) }).success, false)
 })
+
+test('navigation colour is kept and limited to the swatches', () => {
+  const r = HotspotContentSchema.safeParse({ icon: 'nav-floor-stairs-up', nav_color: 'blue' })
+  assert.ok(r.success)
+  assert.equal(r.data.nav_color, 'blue')
+  assert.equal(HotspotContentSchema.safeParse({ nav_color: 'purple' }).success, false)
+  assert.equal(HotspotContentSchema.safeParse({ nav_color: '#ff0000;background:url(x)' }).success, false)
+})
