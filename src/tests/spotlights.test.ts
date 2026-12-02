@@ -65,7 +65,7 @@ function ownerDb(extra: (table: string, op: string, filters: any[]) => any = () 
   return (table: string, op: string, filters: any[]) => {
     const e = extra(table, op, filters)
     if (e !== undefined) return e
-    if (table === 'subscriptions') return { data: null, error: { message: 'none' } }
+    if (table === 'subscriptions') return { data: null, error: { code: 'PGRST116', message: 'no rows' } }
     if (table === 'plans') return { data: { slug: 'free', max_active_properties: 3 }, error: null }
     if (table === 'properties') return { data: { id: SPACE_ID }, error: null, count: 1 }
     if (table === 'scenes') return { data: { id: SCENE_ID, space_id: SPACE_ID }, error: null }

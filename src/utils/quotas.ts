@@ -8,6 +8,26 @@ const GRACE_STATUSES = ['grace_period', 'past_due'] as const
 
 type SubStatus = typeof ACTIVE_STATUSES[number] | typeof GRACE_STATUSES[number] | 'expired' | 'canceled' | 'unpaid' | 'pending_payment'
 
+/**
+ * The plan couldn't be read (database error or timeout). Never treated as
+ * "no subscription": that silently showed paying users the Free plan.
+ * Answered as 503 so the app retries and says what happened.
+ */
+export class PlanUnavailableError extends Error {
+  statusCode = 503
+  code = 'PLAN_UNAVAILABLE'
+  constructor(cause?: string) {
+    super("We couldn't load your plan just now. Please try again in a moment.")
+    this.name = 'PlanUnavailableError'
+    if (cause) (this as any).cause = cause
+  }
+}
+
+/** PostgREST's "no rows" from .single(): the user really has no subscription. */
+export function isNoRows(error: { code?: string } | null | undefined): boolean {
+  return error?.code === 'PGRST116'
+}
+
 export interface QuotaContext {
   plan: Record<string, any>
   subscription: Record<string, any> | null
@@ -49,15 +69,18 @@ export async function checkUserQuota(fastify: FastifyInstance, userId: string): 
     .eq('user_id', userId)
     .single()
 
-  if (subError || !sub) {
-    // No subscription — fall back to Free plan limits
+  // A failed read is not "no subscription": say so instead of handing out Free.
+  if (subError && !isNoRows(subError)) throw new PlanUnavailableError(subError.message)
+
+  if (!sub) {
+    // No subscription row: the user is on the Free plan.
     const { data: freePlan, error: planError } = await fastify.supabase
       .from('plans')
       .select('*')
       .eq('slug', 'free')
       .single()
 
-    if (planError || !freePlan) throw new Error('Free plan not found in database')
+    if (planError || !freePlan) throw new PlanUnavailableError(planError?.message ?? 'Free plan not found in database')
 
     return {
       plan: {

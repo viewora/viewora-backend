@@ -10,6 +10,7 @@ import {
   sendSubscriptionExpiredEmail,
   sendPaymentFailedEmail,
 } from '../email/index.js'
+import { isNoRows, PlanUnavailableError } from '../utils/quotas.js'
 
 const initializeBillingBodySchema = z.object({
   planId: z.string().uuid(),
@@ -347,14 +348,23 @@ export default async function (fastify: FastifyInstance) {
     }
 
     // Run subscription + usage queries in parallel
-    const [{ data: sub }, { data: usage }] = await Promise.all([
+    const [{ data: sub, error: subError }, { data: usage, error: usageError }] = await Promise.all([
       fastify.supabase.from('subscriptions').select('*, plans(*)').eq('user_id', userId).single(),
       fastify.supabase.from('usage_counters').select('active_properties_count, storage_used_bytes').eq('user_id', userId).single(),
     ])
 
+    // A failed read is not "no subscription" (or zero usage). Answering Free
+    // here, and caching it for 5 minutes, showed paying users the Free plan.
+    // "No rows" is the only error that means the user really has none.
+    if ((subError && !isNoRows(subError)) || (usageError && !isNoRows(usageError))) {
+      request.log.error({ subError: subError?.message, usageError: usageError?.message }, 'Billing status lookup failed')
+      throw new PlanUnavailableError(subError?.message ?? usageError?.message)
+    }
+
     let responsePlan: any = sub?.plans || null
     if (!responsePlan) {
-      const { data: freePlan } = await fastify.supabase.from('plans').select('*').eq('slug', 'free').single()
+      const { data: freePlan, error: planError } = await fastify.supabase.from('plans').select('*').eq('slug', 'free').single()
+      if (planError || !freePlan) throw new PlanUnavailableError(planError?.message ?? 'Free plan not found in database')
       responsePlan = freePlan
     }
 

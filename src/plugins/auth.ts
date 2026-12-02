@@ -1,7 +1,7 @@
 import fp from 'fastify-plugin'
 import { createHash } from 'crypto'
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify'
-import { checkUserQuota } from '../utils/quotas.js'
+import { checkUserQuota, PlanUnavailableError } from '../utils/quotas.js'
 
 type RequestIdentity = {
   id: string
@@ -61,20 +61,28 @@ async function enrichIdentity(
       },
     }
   } catch (quotaError: any) {
-    request.log.warn({ err: quotaError?.message }, 'Failed to enrich identity context from quota data')
-    request.identity = {
-      id: user.id,
-      plan: { id: null, name: 'Unknown', isFree: true },
-      permissions: {
-        canWrite: false,
-        leadCaptureEnabled: false,
-        brandingCustomizationEnabled: false,
-        embedsEnabled: false,
-        qrDownloadEnabled: false,
-        advancedAnalyticsEnabled: false,
-      },
-    }
+    // No made-up "Unknown / Free" identity: that showed paying users the Free
+    // plan. The request fails with 503 instead and the app retries.
+    request.log.warn({ err: quotaError?.message }, 'Plan lookup failed')
+    throw quotaError instanceof PlanUnavailableError ? quotaError : new PlanUnavailableError(quotaError?.message)
   }
+}
+
+/** 503 for a plan or auth service we couldn't reach: try again, don't sign out. */
+function sendUnavailable(reply: FastifyReply, message: string) {
+  return reply.code(503).header('Retry-After', '5').send({
+    success: false,
+    code: 'PLAN_UNAVAILABLE',
+    message,
+  })
+}
+
+/** Supabase Auth couldn't be reached (network, 5xx): not a bad token. */
+function isAuthOutage(error: any): boolean {
+  if (!error) return false
+  if (error.name === 'AuthRetryableFetchError') return true
+  // Only clear outage signals: anything else stays a 401, so bad tokens still sign out.
+  return Number(error.status) >= 500
 }
 
 export default fp(async (fastify: FastifyInstance) => {
@@ -99,7 +107,11 @@ export default fp(async (fastify: FastifyInstance) => {
       if (typeof internalUserId !== 'string' || !/^[0-9a-f-]{36}$/i.test(internalUserId)) {
         return reply.code(401).send({ error: { code: 'UNAUTHORIZED', message: 'Missing or invalid internal user id' } })
       }
-      await enrichIdentity(fastify, request, { id: internalUserId, is_anonymous: false })
+      try {
+        await enrichIdentity(fastify, request, { id: internalUserId, is_anonymous: false })
+      } catch (err: any) {
+        return sendUnavailable(reply, err.message)
+      }
       return
     }
 
@@ -131,6 +143,11 @@ export default fp(async (fastify: FastifyInstance) => {
       // any other user — same user.id, same downstream quota/ownership checks.
       const { data: { user }, error } = await fastify.supabase.auth.getUser(token)
 
+      if (error && isAuthOutage(error)) {
+        // A token we couldn't check is not an invalid token: a 401 here signed people out.
+        request.log.error({ error: error.message }, 'Auth service unreachable')
+        return sendUnavailable(reply, "We couldn't check your sign-in just now. Please try again in a moment.")
+      }
       if (error || !user) {
         request.log.warn({ error: error?.message }, 'Auth failed')
         return reply.code(401).send({
@@ -153,8 +170,10 @@ export default fp(async (fastify: FastifyInstance) => {
         })).catch(() => {})
       }
     } catch (err: any) {
+      if (err instanceof PlanUnavailableError) return sendUnavailable(reply, err.message)
       request.log.error(`Auth exception: ${err.message}`)
-      return reply.code(401).send({ error: { code: 'UNAUTHORIZED', message: 'Authentication error' } })
+      // An exception here is our side failing (network, database), not a bad token.
+      return sendUnavailable(reply, "We couldn't check your sign-in just now. Please try again in a moment.")
     }
   })
 })

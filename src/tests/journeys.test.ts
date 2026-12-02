@@ -70,7 +70,7 @@ test('before the migration the list is empty and says so', async () => {
 test('creates a journey on an owned tour', async () => {
   const writes: any[] = []
   const app = await buildApp(supabaseStub((table, op) => {
-    if (table === 'subscriptions') return { data: null, error: { message: 'none' } } // free plan
+    if (table === 'subscriptions') return { data: null, error: { code: 'PGRST116', message: 'no rows' } } // free plan
     if (table === 'plans') return { data: { slug: 'free', max_active_properties: 3 }, error: null }
     if (table === 'properties') return { data: { id: SPACE_ID }, error: null }
     if (table === 'journeys' && op === 'insert') return { data: { id: JOURNEY_ID, title: 'Outpatient visit', steps: [step] }, error: null }

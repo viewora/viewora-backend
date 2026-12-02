@@ -42,7 +42,7 @@ function stub(rows: { audio?: any[]; journey?: any; active?: any }, writes: any[
       for (const m of ['select', 'eq', 'in', 'or', 'order', 'limit']) b[m] = () => b
       for (const m of ['insert', 'update']) b[m] = (row?: any) => { op = m; writes.push({ table, op, row }); return b }
       const result = () => {
-        if (table === 'subscriptions') return { data: null, error: { message: 'none' } } // free plan
+        if (table === 'subscriptions') return { data: null, error: { code: 'PGRST116', message: 'no rows' } } // free plan
         if (table === 'plans') return { data: { slug: 'free', max_active_properties: 3 }, error: null }
         if (table === 'narration_audio') return { data: rows.audio ?? [], error: null }
         if (table === 'journeys' && op === 'select') return { data: rows.journey, error: null }
