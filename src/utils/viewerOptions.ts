@@ -8,6 +8,10 @@ export const viewerOptionsSchema = z.object({
   dock: z.enum(['open', 'closed']).optional(),
   // The scene the tour opens on. Absent (or a scene since deleted) = the first in the list.
   start_scene_id: z.string().uuid().nullable().optional(),
+  // Scenes kept for guided visits only (a process, people at work): the visit
+  // still walks through them, but they're left out of the dock, the map and
+  // every arrow when a visitor explores on their own.
+  guided_only_scene_ids: z.array(z.string().uuid()).max(1000).optional(),
 }).strict()
 
 export type ViewerOptions = z.infer<typeof viewerOptionsSchema>

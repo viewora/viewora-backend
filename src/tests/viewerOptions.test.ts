@@ -21,6 +21,13 @@ test('the start scene must be a scene id', () => {
   assert.equal(viewerOptionsSchema.safeParse({ start_scene_id: 'kitchen' }).success, false)
 })
 
+test('guided-only scenes are a list of scene ids', () => {
+  assert.equal(viewerOptionsSchema.safeParse({ guided_only_scene_ids: [SPACE_ID] }).success, true)
+  assert.equal(viewerOptionsSchema.safeParse({ guided_only_scene_ids: [] }).success, true)
+  assert.equal(viewerOptionsSchema.safeParse({ guided_only_scene_ids: ['furnace'] }).success, false)
+  assert.equal(viewerOptionsSchema.safeParse({ guided_only_scene_ids: SPACE_ID }).success, false)
+})
+
 test('options land on the first settings row, and nothing is added when unreadable', () => {
   const space: any = { property_360_settings: [{ hfov_default: 90 }] }
   attachViewerOptions(space, { dock: 'closed' })
