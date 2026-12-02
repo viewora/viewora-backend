@@ -4,7 +4,8 @@
 -- Purely additive. NULL = defaults (every existing tour looks exactly the same).
 --
 -- Shape (validated by PATCH /spaces/:id/settings, see viewerOptionsSchema in utils/viewerOptions.ts):
---   { "dock": "open" | "closed" }   -- scene dock open or folded when a visitor opens the tour
+--   { "dock": "open" | "closed",     -- scene dock open or folded when a visitor opens the tour
+--     "start_scene_id": "<uuid>" }    -- the scene the tour opens on (absent: the first scene)
 --
 -- get_tour_data() is NOT changed: routes/public.ts reads this column fresh on
 -- every request (like nadir_cover), and skips it while the column is missing.

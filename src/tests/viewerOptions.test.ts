@@ -15,6 +15,12 @@ test('only known dock values pass', () => {
   assert.equal(viewerOptionsSchema.safeParse({ dock: 'open', script: 'x' }).success, false)
 })
 
+test('the start scene must be a scene id', () => {
+  assert.equal(viewerOptionsSchema.safeParse({ start_scene_id: '22222222-2222-4222-8222-222222222222' }).success, true)
+  assert.equal(viewerOptionsSchema.safeParse({ start_scene_id: null }).success, true)
+  assert.equal(viewerOptionsSchema.safeParse({ start_scene_id: 'kitchen' }).success, false)
+})
+
 test('options land on the first settings row, and nothing is added when unreadable', () => {
   const space: any = { property_360_settings: [{ hfov_default: 90 }] }
   attachViewerOptions(space, { dock: 'closed' })

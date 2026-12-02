@@ -6,6 +6,8 @@ import { z } from 'zod'
 export const viewerOptionsSchema = z.object({
   // The scene dock when a visitor opens the tour. Absent = open (the old behaviour).
   dock: z.enum(['open', 'closed']).optional(),
+  // The scene the tour opens on. Absent (or a scene since deleted) = the first in the list.
+  start_scene_id: z.string().uuid().nullable().optional(),
 }).strict()
 
 export type ViewerOptions = z.infer<typeof viewerOptionsSchema>
