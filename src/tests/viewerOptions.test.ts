@@ -1,0 +1,62 @@
+// Dock open or folded on arrival: validated, served, and clear before the migration.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import Fastify from 'fastify'
+
+import spacesRoutes from '../routes/spaces.js'
+import { attachViewerOptions, viewerOptionsSchema } from '../utils/viewerOptions.js'
+
+const SPACE_ID = '11111111-1111-4111-8111-111111111111'
+
+test('only known dock values pass', () => {
+  assert.equal(viewerOptionsSchema.safeParse({ dock: 'closed' }).success, true)
+  assert.equal(viewerOptionsSchema.safeParse({ dock: 'open' }).success, true)
+  assert.equal(viewerOptionsSchema.safeParse({ dock: 'sideways' }).success, false)
+  assert.equal(viewerOptionsSchema.safeParse({ dock: 'open', script: 'x' }).success, false)
+})
+
+test('options land on the first settings row, and nothing is added when unreadable', () => {
+  const space: any = { property_360_settings: [{ hfov_default: 90 }] }
+  attachViewerOptions(space, { dock: 'closed' })
+  assert.deepEqual(space.property_360_settings[0], { hfov_default: 90, viewer_options: { dock: 'closed' } })
+  const untouched: any = { property_360_settings: [{ hfov_default: 90 }] }
+  attachViewerOptions(untouched, undefined)
+  assert.equal('viewer_options' in untouched.property_360_settings[0], false)
+})
+
+function supabaseStub(upsertError: unknown) {
+  return {
+    from(table: string) {
+      const b: any = {}
+      for (const m of ['select', 'eq', 'in', 'order', 'limit', 'upsert', 'update']) b[m] = () => b
+      b.single = async () => table === 'properties' ? { data: { id: SPACE_ID }, error: null } : { data: upsertError ? null : { property_id: SPACE_ID }, error: upsertError }
+      b.maybeSingle = b.single
+      return b
+    },
+  }
+}
+
+async function buildApp(supabase: any) {
+  const app = Fastify()
+  app.decorate('authenticate', async (request: any) => { request.user = { sub: 'user-1' } })
+  app.decorate('supabase', supabase)
+  app.decorate('redis', null as any)
+  await app.register(spacesRoutes, { prefix: '/spaces' })
+  await app.ready()
+  return app
+}
+
+test('saving the dock setting before the migration says which file to run', async () => {
+  const app = await buildApp(supabaseStub({ code: 'PGRST204', message: "Could not find the 'viewer_options' column" }))
+  const res = await app.inject({ method: 'PATCH', url: `/spaces/${SPACE_ID}/settings`, payload: { viewer_options: { dock: 'closed' } } })
+  assert.equal(res.statusCode, 503)
+  assert.match(res.json().statusMessage, /migration-viewer-options\.sql/)
+})
+
+test('a bad dock value is refused', async () => {
+  const app = await buildApp(supabaseStub(null))
+  const res = await app.inject({ method: 'PATCH', url: `/spaces/${SPACE_ID}/settings`, payload: { viewer_options: { dock: 'maybe' } } })
+  assert.equal(res.statusCode, 400)
+  const ok = await app.inject({ method: 'PATCH', url: `/spaces/${SPACE_ID}/settings`, payload: { viewer_options: { dock: 'closed' } } })
+  assert.equal(ok.statusCode, 200)
+})

@@ -11,6 +11,7 @@ import { sceneStoragePrefixes, filesStillUsed } from '../utils/sceneStorage.js'
 import { generateListingDescription } from '../utils/aiDescription.js'
 import { failureReason } from '../utils/gemini.js'
 import { attachNadirCover, nadirCoverSchema, readNadirCover } from '../utils/nadirCover.js'
+import { attachViewerOptions, readViewerOptions, viewerOptionsSchema } from '../utils/viewerOptions.js'
 import { consumeAi, AiLimitError } from '../utils/aiUsage.js'
 import { sanitizeSocialLinks, SOCIAL_KEYS } from '../utils/socialLinks.js'
 import { carCovers } from '../utils/carCover.js'
@@ -155,6 +156,8 @@ const updateSettingsBodySchema = z.object({
   // Tripod cover; null turns it off. Saved on its own by the editor, so a database
   // without the column (migration-nadir-cover.sql) only fails this one save.
   nadir_cover: nadirCoverSchema.nullable().optional(),
+  // Dock open or folded on arrival, etc. Own column (migration-viewer-options.sql), saved on its own too.
+  viewer_options: viewerOptionsSchema.nullable().optional(),
 })
 
 const publishBodySchema = z.object({
@@ -270,7 +273,9 @@ export default async function (fastify: FastifyInstance) {
       property_type: undefined
     }
     // Own query: a database without the column still opens the editor.
-    attachNadirCover(mappedSpace, await readNadirCover(fastify, id))
+    const [nadirCover, viewerOptions] = await Promise.all([readNadirCover(fastify, id), readViewerOptions(fastify, id)])
+    attachNadirCover(mappedSpace, nadirCover)
+    attachViewerOptions(mappedSpace, viewerOptions)
 
     return reply.send(mappedSpace)
   })
@@ -624,6 +629,11 @@ export default async function (fastify: FastifyInstance) {
 
     if (error) {
       fastify.log.error(error)
+      // A column that doesn't exist yet: say which migration adds it instead of a bare 500.
+      if ((error as any).code === '42703' || (error as any).code === 'PGRST204') {
+        const file = 'viewer_options' in body ? 'migration-viewer-options.sql' : 'nadir_cover' in body ? 'migration-nadir-cover.sql' : null
+        if (file) return reply.code(503).send({ statusMessage: `This setting needs a database update first (${file}).` })
+      }
       return reply.code(500).send({ statusMessage: 'Failed to update viewer settings' })
     }
     return reply.send({ settings })

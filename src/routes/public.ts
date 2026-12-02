@@ -9,6 +9,7 @@ import { publicJourneys } from './journeys.js'
 import { ownerEntitlements } from '../utils/quotas.js'
 import { shareImageFor, shareMeta, shareMetaKey, type ShareMeta } from '../utils/shareImage.js'
 import { attachNadirCover, readNadirCover } from '../utils/nadirCover.js'
+import { attachViewerOptions, readViewerOptions } from '../utils/viewerOptions.js'
 import { mergeSpotlightUrls } from '../utils/spotlights.js'
 
 const tourParamsSchema = z.object({
@@ -476,7 +477,7 @@ export default async function publicRoutes(fastify: FastifyInstance) {
       // after another they cost ~2.5 s per request (a database round trip each);
       // in parallel the slowest one sets the time.
       const spaceId = data.space.id
-      const [galleryRes, ownerRes, aerialMaps, floorPlans, vehicleSpins, journeys, , nadirCover] = await Promise.all([
+      const [galleryRes, ownerRes, aerialMaps, floorPlans, vehicleSpins, journeys, , nadirCover, , viewerOptions] = await Promise.all([
         fastify.supabase
           .from('property_media')
           .select('id, public_url, is_primary, sort_order')
@@ -513,8 +514,11 @@ export default async function publicRoutes(fastify: FastifyInstance) {
         // (fetched by the tour only when that scene opens). Skipped before
         // migration-spotlights.sql has run.
         mergeSpotlightUrls(fastify, spaceId, data.scenes),
+        // Viewer options (dock open or folded on arrival) — same, skipped before migration-viewer-options.sql.
+        readViewerOptions(fastify, spaceId),
       ])
       attachNadirCover(data.space, nadirCover)
+      attachViewerOptions(data.space, viewerOptions)
 
       data.gallery = (galleryRes.data || []).map((r: any) => ({ id: r.id, url: r.public_url, is_primary: r.is_primary }))
       // Names of a car's detail photos ("Wheels"): own query, so a database without the
