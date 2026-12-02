@@ -39,3 +39,11 @@ test('navigation colour is kept and limited to the swatches', () => {
   assert.equal(HotspotContentSchema.safeParse({ nav_color: 'purple' }).success, false)
   assert.equal(HotspotContentSchema.safeParse({ nav_color: '#ff0000;background:url(x)' }).success, false)
 })
+
+test('floor label is short letters and digits only', () => {
+  const r = HotspotContentSchema.safeParse({ icon: 'nav-floor-lift', floor_label: 'lg' })
+  assert.ok(r.success)
+  assert.equal(r.data.floor_label, 'LG')
+  assert.equal(HotspotContentSchema.safeParse({ floor_label: 'LEVEL' }).success, false)
+  assert.equal(HotspotContentSchema.safeParse({ floor_label: '<b>' }).success, false)
+})

@@ -44,6 +44,8 @@ export const HotspotContentSchema = z.object({
   // scene_link colour: a named swatch (the app maps it to its fill + ink),
   // so a hotspot can't carry arbitrary CSS into the viewer.
   nav_color: z.enum(['red', 'white', 'charcoal', 'blue', 'green', 'amber']).optional(),
+  // Floor a lift/stairs/escalator hotspot goes to, shown as a badge ("G", "1", "LG", "B2").
+  floor_label: z.string().trim().toUpperCase().regex(/^[A-Z0-9]{1,3}$/).optional(),
   // ── Land ──
   // zone = estate/phase outline; road may carry a 2+ point path drawn as a ground arrow.
   // ── Highlights ── object / area: an outlined thing in the scene that opens
