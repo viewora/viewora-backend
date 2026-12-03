@@ -17,6 +17,13 @@ export const STUDIO_KEY_DAYS = 90
 
 const angle = z.number().finite().min(-7).max(7)  // radians, with room for yaw wrap-around
 
+/** How the highlight looks: the outline's colour and how much it glows. Absent: the default (white, soft shadow). */
+export const SpotlightStyle = z.object({
+  color: z.string().regex(/^#[0-9a-fA-F]{6}$/, 'a colour like #ffffff'),
+  glow: z.enum(['none', 'soft', 'strong']),
+}).strict()
+export type SpotlightStyle = z.infer<typeof SpotlightStyle>
+
 /** What the tour draws (shared/spotlight/types.ts SpotlightObject, minus id / voiceSrc). */
 export const SpotlightData = z.object({
   label: z.string().trim().max(40).default(''),
@@ -30,6 +37,13 @@ export const SpotlightData = z.object({
   /** Where the hint ring sits, when the owner moved it off the object's centre (e.g. a hotspot was on top). */
   ring: z.object({ yaw: angle, pitch: z.number().finite().min(-1.6).max(1.6) }).optional(),
   model: z.object({ src: z.string().url().max(2048), bytes: z.number().int().positive().optional(), scale: z.number().positive().optional() }).nullable().optional(),
+  style: SpotlightStyle.optional(),
+}).strict()
+
+/** The editor's "Highlight look": one style for every object in the chosen scenes (null scene_ids: the whole tour; null style: back to the default). */
+export const StyleBody = z.object({
+  scene_ids: z.array(z.string().uuid()).min(1).max(1000).nullable(),
+  style: SpotlightStyle.nullable(),
 }).strict()
 export type SpotlightData = z.infer<typeof SpotlightData>
 

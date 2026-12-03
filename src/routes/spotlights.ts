@@ -5,7 +5,7 @@ import { checkUserQuota } from '../utils/quotas.js'
 import { VOICES } from '../utils/narration.js'
 import {
   MAX_SPOTLIGHTS_PER_SCENE, STUDIO_KEY_DAYS, SpotlightData, SpotlightSource, decodeVoice,
-  generateStudioKey, hashStudioKey, objectKey, RingBody, parseStudioKey, publishScene, storeVoice, tableMissing,
+  generateStudioKey, hashStudioKey, objectKey, RingBody, StyleBody, parseStudioKey, publishScene, storeVoice, tableMissing,
 } from '../utils/spotlights.js'
 
 // Object Spotlights (see utils/spotlights.ts) and the Studio keys that let
@@ -198,8 +198,12 @@ export default async function spotlightRoutes(fastify: FastifyInstance) {
         space_id: scene.space_id,
         scene_id: scene.id,
         object_key: params.key,
-        // A ring moved in the editor stays put when Studio publishes the object again.
-        data: body.data.ring || !current?.data?.ring ? body.data : { ...body.data, ring: current.data.ring },
+        // A ring moved and a look chosen in the editor stay when Studio publishes the object again.
+        data: {
+          ...body.data,
+          ...(!body.data.ring && current?.data?.ring ? { ring: current.data.ring } : {}),
+          ...(!body.data.style && current?.data?.style ? { style: current.data.style } : {}),
+        },
         voice_url: voiceUrl,
         source: body.source ?? null,
         order_index: orderIndex,
@@ -254,6 +258,46 @@ export default async function spotlightRoutes(fastify: FastifyInstance) {
       fastify.log.error(err)
       return reply.code(500).send({ statusMessage: 'Moved, but the tour could not be updated. Try again.' })
     }
+  })
+
+  // ── The highlight's look, for every object in some scenes or the whole tour ──
+  fastify.post('/spaces/:spaceId/spotlights/style', { preHandler: [fastify.authenticate] }, async (req, reply) => {
+    const userId = (req.user as any).sub
+    const params = parseWithSchema(reply, spaceParams, (req as any).params)
+    if (!params) return
+    const body = parseWithSchema(reply, StyleBody, req.body ?? {})
+    if (!body) return
+    if (!(await ownsSpace(params.spaceId, userId))) return reply.code(404).send({ statusMessage: 'Space not found' })
+    if (!(await canWrite(userId))) return reply.code(403).send({ statusMessage: QUOTA_MESSAGE })
+    const { data: rows, error } = await fastify.supabase
+      .from('scene_spotlights').select('id, scene_id, data').eq('space_id', params.spaceId)
+    if (error) {
+      if (tableMissing(error)) return reply.code(503).send({ statusMessage: NOT_ENABLED })
+      fastify.log.error(error)
+      return reply.code(500).send({ statusMessage: 'Failed to load the spotlights' })
+    }
+    const only = body.scene_ids ? new Set(body.scene_ids) : null
+    const chosen = ((rows ?? []) as any[]).filter(r => !only || only.has(r.scene_id))
+    const now = new Date().toISOString()
+    for (const r of chosen) {
+      const { style: _old, ...rest } = (r.data ?? {}) as Record<string, unknown>
+      const next = body.style ? { ...rest, style: body.style } : rest
+      const { error: upErr } = await fastify.supabase
+        .from('scene_spotlights').update({ data: next, updated_at: now }).eq('id', r.id).eq('space_id', params.spaceId)
+      if (upErr) {
+        fastify.log.error(upErr)
+        return reply.code(500).send({ statusMessage: 'Failed to save the look' })
+      }
+    }
+    const scenes = [...new Set(chosen.map(r => r.scene_id as string))]
+    const files: Array<{ scene_id: string; url: string | null }> = []
+    try {
+      for (const sceneId of scenes) files.push({ scene_id: sceneId, url: await publishScene(fastify, params.spaceId, sceneId) })
+    } catch (err) {
+      fastify.log.error(err)
+      return reply.code(500).send({ statusMessage: 'Saved, but the tour could not be updated. Try again.' })
+    }
+    return reply.send({ updated: chosen.length, files })
   })
 
   // ── Remove one object ────────────────────────────────────────────────────

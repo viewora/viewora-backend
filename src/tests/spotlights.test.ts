@@ -245,6 +245,49 @@ test('moving the ring saves it into the data and rewrites the scene file', async
   assert.equal((await none.inject({ method: 'PATCH', url, headers: { authorization: 'Bearer t' }, payload: { ring: null } })).statusCode, 404)
 })
 
+test('highlight look: set for chosen scenes or the whole tour, reset with null', async () => {
+  const OTHER = '33333333-3333-4333-8333-333333333333'
+  const writes: any[] = []
+  const puts: any[] = []
+  const app = await buildApp(supabaseStub(ownerDb((table, op, filters) =>
+    table === 'scene_spotlights' && op === 'select' && filters.some(f => f[0] === 'space_id')
+      ? { data: [
+          { id: 'a', scene_id: SCENE_ID, data: { ...data, style: { color: '#000000', glow: 'none' } } },
+          { id: 'b', scene_id: OTHER, data },
+        ], error: null }
+      : undefined), writes), puts)
+  const url = `/spaces/${SPACE_ID}/spotlights/style`
+  const auth = { authorization: 'Bearer t' }
+  const style = { color: '#F59E0B', glow: 'strong' }
+  const one = await app.inject({ method: 'POST', url, headers: auth, payload: { scene_ids: [SCENE_ID], style } })
+  assert.equal(one.statusCode, 200, one.body)
+  assert.equal(one.json().updated, 1)
+  const upd = writes.filter(w => w.op === 'update')
+  assert.equal(upd.length, 1)
+  assert.deepEqual(upd[0].row.data.style, style)
+  assert.equal(upd[0].row.data.title, data.title)
+  writes.length = 0
+  const all = await app.inject({ method: 'POST', url, headers: auth, payload: { scene_ids: null, style: null } })
+  assert.equal(all.statusCode, 200, all.body)
+  assert.equal(all.json().updated, 2)
+  assert.ok(writes.filter(w => w.op === 'update').every(w => !('style' in w.row.data)))
+  // bad colour, unknown glow, no login
+  assert.equal((await app.inject({ method: 'POST', url, headers: auth, payload: { scene_ids: null, style: { color: 'red', glow: 'soft' } } })).statusCode, 400)
+  assert.equal((await app.inject({ method: 'POST', url, headers: auth, payload: { scene_ids: null, style: { color: '#ffffff', glow: 'neon' } } })).statusCode, 400)
+  assert.equal((await app.inject({ method: 'POST', url, payload: { scene_ids: null, style: null } })).statusCode, 401)
+})
+
+test('Studio publishing again keeps a look chosen in the editor', async () => {
+  const writes: any[] = []
+  const app = await buildApp(supabaseStub(ownerDb((table, op) =>
+    table === 'scene_spotlights' && op === 'select'
+      ? { data: [{ object_key: 'black-chairs', data: { ...data, style: { color: '#ffffff', glow: 'soft' } }, voice_url: null, order_index: 0 }], error: null }
+      : undefined), writes))
+  const res = await app.inject({ method: 'PUT', url: `/scenes/${SCENE_ID}/spotlights/black-chairs`, headers: { authorization: 'Bearer t' }, payload: { data } })
+  assert.equal(res.statusCode, 200, res.body)
+  assert.deepEqual(writes.find(w => w.op === 'upsert' && w.table === 'scene_spotlights').row.data.style, { color: '#ffffff', glow: 'soft' })
+})
+
 test('Studio publishing again keeps a ring moved in the editor', async () => {
   const writes: any[] = []
   const app = await buildApp(supabaseStub(ownerDb((table, op) =>
