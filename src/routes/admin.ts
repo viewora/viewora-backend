@@ -1,4 +1,5 @@
 import { FastifyInstance } from 'fastify'
+import { searchTerm } from '../utils/searchTerm.js'
 import { timingSafeEqual } from 'crypto'
 import { getCleanupDashboardState } from '../utils/metrics.js'
 import { queueRetileScenes } from '../utils/retile.js'
@@ -114,7 +115,8 @@ export default async function (fastify: FastifyInstance) {
 
   fastify.get('/users', async (request, reply) => {
     try {
-      const { page = '1', limit = '25', search = '', plan = '', status = '' } = request.query as any
+      const { page = '1', limit = '25', plan = '', status = '' } = request.query as any
+      const search = searchTerm((request.query as any)?.search)
       const pageNum = Math.max(1, parseInt(page))
       const limitNum = Math.min(100, parseInt(limit))
       const from = (pageNum - 1) * limitNum
@@ -517,7 +519,8 @@ export default async function (fastify: FastifyInstance) {
 
   fastify.get('/spaces', async (request, reply) => {
     try {
-      const { page = '1', limit = '25', search = '', published = '' } = request.query as any
+      const { page = '1', limit = '25', published = '' } = request.query as any
+      const search = searchTerm((request.query as any)?.search)
       const pageNum = Math.max(1, parseInt(page))
       const limitNum = Math.min(100, parseInt(limit))
       const from = (pageNum - 1) * limitNum
@@ -943,7 +946,8 @@ export default async function (fastify: FastifyInstance) {
 
   fastify.get('/leads', async (request, reply) => {
     try {
-      const { page = '1', limit = '25', search = '', status = '' } = request.query as any
+      const { page = '1', limit = '25', status = '' } = request.query as any
+      const search = searchTerm((request.query as any)?.search)
       const pageNum = Math.max(1, parseInt(page))
       const limitNum = Math.min(100, parseInt(limit))
       const from = (pageNum - 1) * limitNum
@@ -1050,7 +1054,8 @@ export default async function (fastify: FastifyInstance) {
 
   fastify.get('/capture-requests', async (request, reply) => {
     try {
-      const { page = '1', limit = '50', search = '', status = '', dept = '' } = request.query as any
+      const { page = '1', limit = '50', status = '', dept = '' } = request.query as any
+      const search = searchTerm((request.query as any)?.search)
       const pageNum  = Math.max(1, parseInt(page))
       const limitNum = Math.min(200, parseInt(limit))
       const from = (pageNum - 1) * limitNum
@@ -1575,7 +1580,8 @@ export default async function (fastify: FastifyInstance) {
    */
   fastify.get('/leads/export', async (request, reply) => {
     try {
-      const { search = '', status = '' } = request.query as any
+      const { status = '' } = request.query as any
+      const search = searchTerm((request.query as any)?.search)
 
       let query = fastify.supabase
         .from('leads')

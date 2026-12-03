@@ -1,5 +1,6 @@
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
+import { searchTerm } from '../utils/searchTerm.js'
 import { parseWithSchema } from '../utils/validation.js'
 import { LISTING_SELECT_FRAGMENT, mapListingRow } from '../utils/listingMapper.js'
 import { mergeSceneGroups, publicAerialMaps } from './aerial.js'
@@ -233,7 +234,8 @@ export default async function publicRoutes(fastify: FastifyInstance) {
       else if (!query.status) builder = builder.eq('listing_status', 'available')
       // Search tab (§7) matches on location or title — a buyer typing
       // "Kilimani" or a car's make/model should both work.
-      if (query.q) builder = builder.or(`location_text.ilike.%${query.q}%,title.ilike.%${query.q}%`)
+      const q = searchTerm(query.q)
+      if (q) builder = builder.or(`location_text.ilike.%${q}%,title.ilike.%${q}%`)
       if (query.price_min) builder = builder.gte('price_kes', Number(query.price_min))
       if (query.price_max) builder = builder.lte('price_kes', Number(query.price_max))
       if (query.beds_min) builder = builder.gte('bedrooms', Number(query.beds_min))
