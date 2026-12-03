@@ -10,6 +10,7 @@ const OTHER = '33333333-3333-4333-8333-333333333333'
 
 function supabaseStub(result: (table: string, op: string) => any, writes: any[] = []) {
   return {
+    rpc: async (fn: string, args: any) => { writes.push({ table: 'rpc:' + fn, op: 'rpc', row: args }); return { data: null, error: null } },
     from(table: string) {
       let op = 'select'
       const b: any = {}
@@ -44,7 +45,7 @@ async function build(opts: { owner?: boolean; headOk?: boolean; writes?: any[]; 
   })
   app.decorate('supabase', supabaseStub(db(opts.owner ?? true), opts.writes) as any)
   app.decorate('redis', null as any)
-  app.decorate('s3', { send: async () => { if (opts.headOk === false) throw new Error('NotFound'); return {} } } as any)
+  app.decorate('s3', { send: async () => { if (opts.headOk === false) throw new Error('NotFound'); return { ContentLength: 12_345 } } } as any)
   app.decorate('uploadQueue', { add: async (name: string, data: any) => { opts.jobs?.push({ name, data }) } } as any)
   await app.register(sceneReplaceRoutes, { sign: async (cmd: any) => `https://signed.example/${cmd.input.Key}` })
   return app
@@ -82,7 +83,8 @@ test('replace: points the scene at the new photo and re-tiles it; hotspots untou
   const res = await app.inject({ method: 'POST', url: `/scenes/${SCENE}/replace-image`, headers: auth, payload: { key } })
   assert.equal(res.statusCode, 202, res.body)
   assert.equal(res.json().variant, 'replace-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
-  assert.deepEqual(writes.map(w => w.table), ['scenes'])     // nothing else is written
+  assert.deepEqual(writes.map(w => w.table), ['scenes', 'rpc:increment_storage_usage'])   // hotspots untouched
+  assert.equal(writes[1].row.bytes, 12_345)                    // the new photo counts toward storage
   assert.equal(writes[0].row.raw_image_url, `https://media.viewora.software/${key}`)
   assert.equal(jobs[0].name, 'tile-scene')
   assert.equal(jobs[0].data.variant, 'replace-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
@@ -106,6 +108,7 @@ test('replace: going back to an earlier photo of the scene (undo)', async () => 
   assert.equal(res.statusCode, 202, res.body)
   assert.match(res.json().variant, /^restore-/)
   assert.equal(writes[0].row.raw_image_url, old)
+  assert.ok(!writes.some(w => w.table.startsWith('rpc:')))     // going back adds nothing
   assert.equal(jobs[0].data.rawImageUrl, old)
   // another scene's folder, another site, a missing file
   const notOurs = `https://media.viewora.software/spaces/${SPACE}/scenes/${OTHER}/x.jpg`

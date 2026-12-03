@@ -49,11 +49,11 @@ export default async function sceneReplaceRoutes(
   async function ownedScene(sceneId: string, userId: string) {
     const { data } = await fastify.supabase
       .from('scenes')
-      .select('id, space_id, status, properties!inner(user_id)')
+      .select('id, space_id, status, raw_image_url, properties!inner(user_id)')
       .eq('id', sceneId)
       .eq('properties.user_id', userId)
       .maybeSingle()
-    return data as { id: string; space_id: string; status: string } | null
+    return data as { id: string; space_id: string; status: string; raw_image_url: string | null } | null
   }
 
   fastify.post('/scenes/:sceneId/replace-image/upload-url', {
@@ -100,9 +100,15 @@ export default async function sceneReplaceRoutes(
     const scene = await ownedScene(params.sceneId, userId)
     if (!scene) return reply.code(404).send({ statusMessage: 'Scene not found' })
     if (!fastify.uploadQueue) return reply.code(503).send({ statusMessage: 'Background processing is unavailable right now.' })
+    let size = 0
     const exists = async (key: string) => {
-      try { await fastify.s3.send(new HeadObjectCommand({ Bucket: process.env.R2_BUCKET_NAME!, Key: key })); return true } catch { return false }
+      try {
+        const head: any = await fastify.s3.send(new HeadObjectCommand({ Bucket: process.env.R2_BUCKET_NAME!, Key: key }))
+        size = Number(head?.ContentLength ?? 0)
+        return true
+      } catch { return false }
     }
+    let newUpload = false
 
     let rawImageUrl: string
     let original: string | null = null
@@ -114,6 +120,7 @@ export default async function sceneReplaceRoutes(
       if (!(await exists(body.key))) return reply.code(400).send({ statusMessage: 'The new photo has not finished uploading. Try again.' })
       rawImageUrl = `${process.env.MEDIA_DOMAIN || 'https://media.viewora.software'}/${body.key}`
       variant = `replace-${m[1]}`
+      newUpload = scene.raw_image_url !== rawImageUrl
     } else {
       // Only a photo of this scene: in its own folder, or the tour's own upload.
       const ok = async (url: string) => {
@@ -141,6 +148,12 @@ export default async function sceneReplaceRoutes(
     if (error) {
       fastify.log.error(error)
       return reply.code(500).send({ statusMessage: 'Failed to replace the photo' })
+    }
+    // A new photo counts toward storage (freed when the scene is deleted).
+    if (newUpload && size > 0) {
+      await fastify.supabase.rpc('increment_storage_usage', { u_id: userId, bytes: size })
+        .then(({ error }: any) => { if (error) fastify.log.warn({ err: error.message }, 'replace-image: storage not counted') })
+      await (fastify as any).redis?.del(`billing:status:${userId}`).catch(() => {})
     }
     await fastify.uploadQueue.add('tile-scene', {
       sceneId: scene.id, rawImageUrl, spaceId: scene.space_id, userId, variant,

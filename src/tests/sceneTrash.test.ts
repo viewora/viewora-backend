@@ -84,3 +84,26 @@ test('the delayed clean-up leaves a restored scene alone', async () => {
   assert.equal(r, 'restored')
   assert.equal(sent.length, 0)
 })
+
+test('the clean-up frees the scene folder and the storage of replaced photos', async () => {
+  process.env.R2_BUCKET_NAME = 'bucket'
+  const sent: any[] = []
+  const rpcs: any[] = []
+  const db: any = fakeDb({ scenes: [] })
+  db.rpc = async (fn: string, args: any) => { rpcs.push({ fn, args }); return { data: null, error: null } }
+  const s3 = { send: async (c: any) => {
+    sent.push(c)
+    if (c.constructor.name === 'ListObjectsV2Command') return { Contents: [
+      { Key: 'spaces/p1/scenes/s1/thumbnail.jpg', Size: 10 },
+      { Key: 'spaces/p1/scenes/s1/replace/a.jpg', Size: 700 },
+    ] }
+    return {}
+  } }
+  const log = { info() {}, warn() {}, error() {} }
+  const r = await purgeDeletedScene({ supabase: db, s3: s3 as any, log }, {
+    sceneId: 's1', spaceId: 'p1', userId: 'u1', uploadedUrl: null, mediaRecord: null, storage: {}, snapshot: null,
+  })
+  assert.equal(r, 'purged')
+  assert.equal(sent[0].input.Prefix, 'spaces/p1/scenes/s1/')
+  assert.deepEqual(rpcs.filter(r => r.fn === 'decrement_storage_usage'), [{ fn: 'decrement_storage_usage', args: { u_id: 'u1', bytes: 700 } }])
+})

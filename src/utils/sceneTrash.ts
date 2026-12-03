@@ -34,6 +34,11 @@ export interface PurgeSceneData {
 }
 
 type Db = any
+
+/** A photo uploaded with "Replace photo" (counted in storage when it arrived). */
+export function isReplacedPhotoKey(key: string, sceneId: string): boolean {
+  return key.includes(`/scenes/${sceneId}/replace/`)
+}
 type Log = { info: (...a: any[]) => void; warn: (...a: any[]) => void; error: (...a: any[]) => void }
 
 /** Everything the delete cascade removes, read just before the delete. */
@@ -105,7 +110,7 @@ export async function purgeDeletedScene(
   if (back) return 'restored'
 
   // A copy of this scene in another tour ("Add to existing tour") shares its files.
-  const prefixes = sceneStoragePrefixes(spaceId, data.storage as any)
+  const prefixes = sceneStoragePrefixes(spaceId, { ...data.storage, id: sceneId })
   const shared = await filesStillUsed(
     supabase, prefixes,
     mediaRecord?.storage_key ? [mediaRecord.storage_key] : [],
@@ -144,6 +149,8 @@ export async function purgeDeletedScene(
   // Clean up R2: tiles directory + original panorama
   const bucketName = process.env.R2_BUCKET_NAME
   if (!bucketName) return 'purged'
+  // Photos put in with "Replace photo" were counted when they arrived (replace/ folder).
+  let replacedBytes = 0
   // A scene moved from another tour keeps its files in that tour's folder.
   for (const tilesPrefix of prefixes) {
     if (shared.has(tilesPrefix)) continue
@@ -153,6 +160,7 @@ export async function purgeDeletedScene(
       do {
         const listed = await s3.send(new ListObjectsV2Command({ Bucket: bucketName, Prefix: tilesPrefix, ContinuationToken: token }))
         const objects = (listed.Contents ?? []).filter(o => o.Key).map(o => ({ Key: o.Key as string }))
+        for (const o of listed.Contents ?? []) if (o.Key && isReplacedPhotoKey(o.Key, sceneId)) replacedBytes += Number(o.Size ?? 0)
         if (objects.length > 0) {
           await s3.send(new DeleteObjectsCommand({ Bucket: bucketName, Delete: { Objects: objects } }))
         }
@@ -160,6 +168,14 @@ export async function purgeDeletedScene(
       } while (token)
     } catch (err) {
       log.error(err, `Failed to delete R2 tiles for scene ${sceneId}`)
+    }
+  }
+  if (replacedBytes > 0) {
+    try {
+      await supabase.rpc('decrement_storage_usage', { u_id: userId, bytes: replacedBytes })
+      await deps.delCache?.(`billing:status:${userId}`)?.catch?.(() => {})
+    } catch (err) {
+      log.error(err, `Failed to release replaced-photo storage for scene ${sceneId}`)
     }
   }
   if (mediaRecord?.storage_key && !keepUpload) {
