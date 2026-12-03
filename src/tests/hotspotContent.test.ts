@@ -47,3 +47,11 @@ test('floor label is short letters and digits only', () => {
   assert.equal(HotspotContentSchema.safeParse({ floor_label: 'LEVEL' }).success, false)
   assert.equal(HotspotContentSchema.safeParse({ floor_label: '<b>' }).success, false)
 })
+
+test('info card look: the five styles and named colours pass, anything else is refused', () => {
+  for (const card_style of ['reveal', 'bubble', 'note', 'flip', 'tip']) {
+    assert.equal(HotspotContentSchema.safeParse({ card_style, card_color: 'amber' }).success, true)
+  }
+  assert.equal(HotspotContentSchema.safeParse({ card_style: 'spin' }).success, false)
+  assert.equal(HotspotContentSchema.safeParse({ card_style: 'reveal', card_color: '#ff0000' }).success, false)
+})

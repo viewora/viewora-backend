@@ -46,6 +46,10 @@ export const HotspotContentSchema = z.object({
   nav_color: z.enum(['red', 'white', 'charcoal', 'blue', 'green', 'amber']).optional(),
   // Floor a lift/stairs/escalator hotspot goes to, shown as a badge ("G", "1", "LG", "B2").
   floor_label: z.string().trim().toUpperCase().regex(/^[A-Z0-9]{1,3}$/).optional(),
+  // info only: one of the animated card looks (app: shared/utils/viewerAdapters/cardStyles.ts)
+  // and its accent, a named swatch like nav_color.
+  card_style: z.enum(['reveal', 'bubble', 'note', 'flip', 'tip']).optional(),
+  card_color: z.enum(['red', 'white', 'charcoal', 'blue', 'green', 'amber']).optional(),
   // ── Land ──
   // zone = estate/phase outline; road may carry a 2+ point path drawn as a ground arrow.
   // ── Highlights ── object / area: an outlined thing in the scene that opens
