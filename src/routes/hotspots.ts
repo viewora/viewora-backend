@@ -49,7 +49,9 @@ export const HotspotContentSchema = z.object({
   // info only: one of the animated card looks (app: shared/utils/viewerAdapters/cardStyles.ts)
   // and its accent, a named swatch like nav_color.
   card_style: z.enum(['reveal', 'bubble', 'note', 'flip', 'tip']).optional(),
-  card_color: z.enum(['red', 'white', 'charcoal', 'blue', 'green', 'amber']).optional(),
+  // One of the six named colours, or any #rrggbb.
+  card_color: z.union([z.enum(['red', 'white', 'charcoal', 'blue', 'green', 'amber']), z.string().regex(/^#[0-9a-fA-F]{6}$/)]).optional(),
+  card_icon_color: z.union([z.literal('dark'), z.string().regex(/^#[0-9a-fA-F]{6}$/)]).optional(),
   // info only: a YouTube video played full screen from the card (never autoplayed in the scene).
   video_url: z.string().max(300).regex(/^https:\/\/(www\.|m\.)?(youtube\.com\/(watch\?(.*&)?v=|embed\/|shorts\/)|youtu\.be\/)[\w-]{11}/, 'a YouTube link').optional(),
   // ── Land ──

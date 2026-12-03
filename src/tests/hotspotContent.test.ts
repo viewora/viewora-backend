@@ -53,7 +53,13 @@ test('info card look: the five styles and named colours pass, anything else is r
     assert.equal(HotspotContentSchema.safeParse({ card_style, card_color: 'amber' }).success, true)
   }
   assert.equal(HotspotContentSchema.safeParse({ card_style: 'spin' }).success, false)
-  assert.equal(HotspotContentSchema.safeParse({ card_style: 'reveal', card_color: '#ff0000' }).success, false)
+  // any #rrggbb is fine; anything else (CSS injection, names) is not
+  assert.equal(HotspotContentSchema.safeParse({ card_style: 'reveal', card_color: '#ff0000' }).success, true)
+  assert.equal(HotspotContentSchema.safeParse({ card_style: 'reveal', card_color: 'red;background:url(x)' }).success, false)
+  assert.equal(HotspotContentSchema.safeParse({ card_style: 'reveal', card_color: 'purple' }).success, false)
+  assert.equal(HotspotContentSchema.safeParse({ card_style: 'tip', card_icon_color: 'dark' }).success, true)
+  assert.equal(HotspotContentSchema.safeParse({ card_style: 'tip', card_icon_color: '#00ff00' }).success, true)
+  assert.equal(HotspotContentSchema.safeParse({ card_style: 'tip', card_icon_color: 'url(x)' }).success, false)
 })
 
 test('info card video: YouTube links pass, other sites are refused', () => {
