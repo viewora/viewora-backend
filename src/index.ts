@@ -6,6 +6,7 @@ import cors from '@fastify/cors'
 import compress from '@fastify/compress'
 import dotenv from 'dotenv'
 import rawBody from 'fastify-raw-body'
+import { trustProxy } from './utils/trustedProxy.js'
 import rateLimit from '@fastify/rate-limit'
 import { randomUUID } from 'crypto'
 
@@ -97,6 +98,8 @@ if (missing.length) {
 const fastify = Fastify({
   logger: true,
   bodyLimit: 262144000, // 250MB
+  // request.ip = the visitor, not Railway's proxy (see utils/trustedProxy.ts)
+  trustProxy,
 })
 
 type ApiSuccessEnvelope = {
