@@ -12,6 +12,7 @@ export const viewerOptionsSchema = z.object({
   // still walks through them, but they're left out of the dock, the map and
   // every arrow when a visitor explores on their own.
   guided_only_scene_ids: z.array(z.string().uuid()).max(1000).optional(),
+  explore_only_scene_ids: z.array(z.string().uuid()).max(1000).optional(),
 }).strict()
 
 export type ViewerOptions = z.infer<typeof viewerOptionsSchema>
