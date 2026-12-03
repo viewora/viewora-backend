@@ -3,6 +3,14 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 
+const PI = Math.PI + 1e-6
+const range = (lim: number) => z.tuple([z.number().min(-lim).max(lim), z.number().min(-lim).max(lim)])
+/** How far a visitor can look in one scene (radians). yaw [from, to] runs left to right and may cross ±180°. */
+export const sceneLimitSchema = z.object({
+  yaw: range(PI).optional(),
+  pitch: range(PI / 2).refine(([a, b]) => a < b, 'bottom must be below top').optional(),
+}).strict()
+
 export const viewerOptionsSchema = z.object({
   // The scene dock when a visitor opens the tour. Absent = open (the old behaviour).
   dock: z.enum(['open', 'closed']).optional(),
@@ -13,6 +21,9 @@ export const viewerOptionsSchema = z.object({
   // every arrow when a visitor explores on their own.
   guided_only_scene_ids: z.array(z.string().uuid()).max(1000).optional(),
   explore_only_scene_ids: z.array(z.string().uuid()).max(1000).optional(),
+  // Per scene: hide part of it from visitors (a messy corner, the tripod, a neighbour's plot).
+  scene_limits: z.record(z.string().uuid(), sceneLimitSchema)
+    .refine(o => Object.keys(o).length <= 1000, 'too many scenes').optional(),
 }).strict()
 
 export type ViewerOptions = z.infer<typeof viewerOptionsSchema>

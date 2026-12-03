@@ -75,6 +75,10 @@ export const HotspotContentSchema = z.object({
   view: z.object({ yaw: z.number(), pitch: z.number(), zoom: z.number().min(0).max(100) }).optional(),
   /** Owner-typed rows, e.g. Capacity | 6 cars. */
   facts: z.array(z.object({ label: shortText(40), value: shortText(60) })).max(8).optional(),
+  /** Place in the scene's highlight list (the order a guided visit shows them). */
+  order: z.number().int().min(0).max(999).optional(),
+  /** Kept in the editor but not shown to visitors. */
+  hidden: z.boolean().optional(),
 }).refine(c => (c.kind !== 'plot' && c.kind !== 'zone' && c.kind !== 'object' && c.kind !== 'area') || (c.points?.length ?? 0) >= 3, {
   message: 'A plot, estate outline or highlight needs at least 3 points',
   path: ['points'],

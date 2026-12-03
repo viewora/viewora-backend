@@ -70,3 +70,10 @@ test('info card video: YouTube links pass, other sites are refused', () => {
     assert.equal(HotspotContentSchema.safeParse({ video_url }).success, false, video_url)
   }
 })
+
+test('highlights: order and hidden', () => {
+  const pts = [{ yaw: 0, pitch: 0 }, { yaw: 0.1, pitch: 0 }, { yaw: 0.1, pitch: 0.1 }]
+  assert.ok(HotspotContentSchema.safeParse({ kind: 'object', points: pts, order: 3, hidden: true }).success)
+  assert.ok(!HotspotContentSchema.safeParse({ kind: 'object', points: pts, order: -1 }).success)
+  assert.ok(!HotspotContentSchema.safeParse({ kind: 'object', points: pts, order: 1.5 }).success)
+})

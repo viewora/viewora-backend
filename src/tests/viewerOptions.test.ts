@@ -75,3 +75,13 @@ test('a bad dock value is refused', async () => {
   const ok = await app.inject({ method: 'PATCH', url: `/spaces/${SPACE_ID}/settings`, payload: { viewer_options: { dock: 'closed' } } })
   assert.equal(ok.statusCode, 200)
 })
+
+test('scene viewing limits', () => {
+  const id = '11111111-1111-4111-8111-111111111111'
+  assert.ok(viewerOptionsSchema.safeParse({ scene_limits: { [id]: { yaw: [2.5, -2.5], pitch: [-0.5, 0.8] } } }).success)
+  assert.ok(viewerOptionsSchema.safeParse({ scene_limits: { [id]: { yaw: [-1, 1] } } }).success)
+  assert.ok(!viewerOptionsSchema.safeParse({ scene_limits: { [id]: { pitch: [0.5, -0.5] } } }).success)
+  assert.ok(!viewerOptionsSchema.safeParse({ scene_limits: { [id]: { yaw: [-4, 1] } } }).success)
+  assert.ok(!viewerOptionsSchema.safeParse({ scene_limits: { 'not-a-uuid': {} } }).success)
+  assert.ok(!viewerOptionsSchema.safeParse({ scene_limits: { [id]: { css: 'x' } } }).success)
+})
