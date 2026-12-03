@@ -96,3 +96,25 @@ test('replace: refuses a key for another scene, and a photo that never arrived',
   const key = `spaces/${SPACE}/scenes/${SCENE}/replace/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jpg`
   assert.equal((await missing.inject({ method: 'POST', url: `/scenes/${SCENE}/replace-image`, headers: auth, payload: { key } })).statusCode, 400)
 })
+
+test('replace: going back to an earlier photo of the scene (undo)', async () => {
+  const writes: any[] = []
+  const jobs: any[] = []
+  const app = await build({ writes, jobs })
+  const old = `https://media.viewora.software/spaces/${SPACE}/scenes/${SCENE}/replace/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jpg`
+  const res = await app.inject({ method: 'POST', url: `/scenes/${SCENE}/replace-image`, headers: auth, payload: { restore: { raw: old, original: null } } })
+  assert.equal(res.statusCode, 202, res.body)
+  assert.match(res.json().variant, /^restore-/)
+  assert.equal(writes[0].row.raw_image_url, old)
+  assert.equal(jobs[0].data.rawImageUrl, old)
+  // another scene's folder, another site, a missing file
+  const notOurs = `https://media.viewora.software/spaces/${SPACE}/scenes/${OTHER}/x.jpg`
+  const stub = await build({ owner: true })
+  ;(stub as any).supabase.from = ((orig: any) => (t: string) => t === 'property_media'
+    ? { select: () => ({ eq: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null }) }) }) }) }
+    : orig(t))((stub as any).supabase.from)
+  assert.equal((await stub.inject({ method: 'POST', url: `/scenes/${SCENE}/replace-image`, headers: auth, payload: { restore: { raw: notOurs } } })).statusCode, 400)
+  assert.equal((await app.inject({ method: 'POST', url: `/scenes/${SCENE}/replace-image`, headers: auth, payload: { restore: { raw: 'https://evil.example/x.jpg' } } })).statusCode, 400)
+  const missing = await build({ headOk: false })
+  assert.equal((await missing.inject({ method: 'POST', url: `/scenes/${SCENE}/replace-image`, headers: auth, payload: { restore: { raw: old } } })).statusCode, 400)
+})

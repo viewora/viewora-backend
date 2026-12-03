@@ -22,9 +22,19 @@ const UploadBody = z.object({
   contentType: z.enum(['image/jpeg', 'image/png', 'image/webp']),
   fileSize: z.number().int().positive(),
 }).strict()
-const ReplaceBody = z.object({ key: z.string().max(300) }).strict()
+const ReplaceBody = z.union([
+  z.object({ key: z.string().max(300) }).strict(),
+  // Undo / redo: go back to a photo this scene had before (and its AI-edit original).
+  z.object({ restore: z.object({ raw: z.string().url().max(600), original: z.string().url().max(600).nullable().optional() }).strict() }).strict(),
+])
 
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+/** The storage key of a media URL, or null for any other host. */
+export function mediaKey(url: string): string | null {
+  const media = process.env.MEDIA_DOMAIN || 'https://media.viewora.software'
+  return url.startsWith(media + '/') ? decodeURIComponent(url.slice(media.length + 1)).split('?')[0] : null
+}
+
 /** The only keys step 3 accepts: this scene's own replace folder. */
 export function replaceKeyPattern(spaceId: string, sceneId: string): RegExp {
   return new RegExp(`^spaces/${spaceId}/scenes/${sceneId}/replace/(${UUID})\\.(jpg|png|webp)$`)
@@ -89,23 +99,44 @@ export default async function sceneReplaceRoutes(
     if (!body) return
     const scene = await ownedScene(params.sceneId, userId)
     if (!scene) return reply.code(404).send({ statusMessage: 'Scene not found' })
-    const m = body.key.match(replaceKeyPattern(scene.space_id, scene.id))
-    if (!m) return reply.code(400).send({ statusMessage: 'That upload is not for this scene.' })
     if (!fastify.uploadQueue) return reply.code(503).send({ statusMessage: 'Background processing is unavailable right now.' })
-
-    // The photo must really be there (the browser's PUT finished).
-    try {
-      await fastify.s3.send(new HeadObjectCommand({ Bucket: process.env.R2_BUCKET_NAME!, Key: body.key }))
-    } catch {
-      return reply.code(400).send({ statusMessage: 'The new photo has not finished uploading. Try again.' })
+    const exists = async (key: string) => {
+      try { await fastify.s3.send(new HeadObjectCommand({ Bucket: process.env.R2_BUCKET_NAME!, Key: key })); return true } catch { return false }
     }
 
-    const media = process.env.MEDIA_DOMAIN || 'https://media.viewora.software'
-    const rawImageUrl = `${media}/${body.key}`
-    const variant = `replace-${m[1]}`
+    let rawImageUrl: string
+    let original: string | null = null
+    let variant: string
+    if ('key' in body) {
+      const m = body.key.match(replaceKeyPattern(scene.space_id, scene.id))
+      if (!m) return reply.code(400).send({ statusMessage: 'That upload is not for this scene.' })
+      // The photo must really be there (the browser's PUT finished).
+      if (!(await exists(body.key))) return reply.code(400).send({ statusMessage: 'The new photo has not finished uploading. Try again.' })
+      rawImageUrl = `${process.env.MEDIA_DOMAIN || 'https://media.viewora.software'}/${body.key}`
+      variant = `replace-${m[1]}`
+    } else {
+      // Only a photo of this scene: in its own folder, or the tour's own upload.
+      const ok = async (url: string) => {
+        const key = mediaKey(url)
+        if (!key || key.includes('..')) return false
+        if (!key.startsWith(`spaces/${scene.space_id}/scenes/${scene.id}/`)) {
+          const { data: media } = await fastify.supabase.from('property_media')
+            .select('id').eq('property_id', scene.space_id).eq('public_url', url).maybeSingle()
+          if (!media) return false
+        }
+        return exists(key)
+      }
+      if (!(await ok(body.restore.raw))) return reply.code(400).send({ statusMessage: 'That photo is no longer available for this scene.' })
+      if (body.restore.original && !(await ok(body.restore.original))) return reply.code(400).send({ statusMessage: 'That photo is no longer available for this scene.' })
+      rawImageUrl = body.restore.raw
+      original = body.restore.original ?? null
+      variant = `restore-${randomUUID()}`
+    }
+
     const { error } = await fastify.supabase.from('scenes')
-      // A different photo: AI-edit undo would bring back the old one, so it's cleared.
-      .update({ raw_image_url: rawImageUrl, original_raw_image_url: null })
+      // A new photo: AI-edit undo would bring back the old one, so it's cleared.
+      // Going back to an earlier photo brings back its AI-edit original too.
+      .update({ raw_image_url: rawImageUrl, original_raw_image_url: original })
       .eq('id', scene.id)
     if (error) {
       fastify.log.error(error)

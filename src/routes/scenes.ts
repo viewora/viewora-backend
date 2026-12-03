@@ -1,11 +1,10 @@
 import { FastifyInstance } from 'fastify'
-import { DeleteObjectCommand, DeleteObjectsCommand, ListObjectsV2Command } from '@aws-sdk/client-s3'
 import { z } from 'zod'
 import { parseWithSchema } from '../utils/validation.js'
 import { invalidateSpaceCache, invalidateTourCache, purgeSceneTiles } from '../utils/cache.js'
 import { checkUserQuota, canCreateScene, quotaLimitMessage } from '../utils/quotas.js'
 import { recoverStuckScenes } from '../utils/sceneRecovery.js'
-import { sceneStoragePrefixes, filesStillUsed } from '../utils/sceneStorage.js'
+import { PURGE_SCENE_JOB, TRASH_GRACE_MS, purgeDeletedScene, purgeJobId, restoreSceneRows, snapshotScene, type PurgeSceneData } from '../utils/sceneTrash.js'
 
 // ── Param schemas ─────────────────────────────────────────────
 const sceneParamsSchema = z.object({ sceneId: z.string().uuid() })
@@ -369,6 +368,8 @@ export default async function scenesRoutes(fastify: FastifyInstance) {
         .eq('target_scene_id', params.sceneId),
     ])
 
+    // Read before the cascade removes it, so the delete can be undone.
+    const snapshot = fastify.uploadQueue ? await snapshotScene(fastify.supabase, params.sceneId).catch(() => null) : null
     const { error: deleteError } = await fastify.supabase.from('scenes').delete().eq('id', params.sceneId)
     if (deleteError) {
       fastify.log.error(deleteError, 'Failed to delete scene')
@@ -383,85 +384,95 @@ export default async function scenesRoutes(fastify: FastifyInstance) {
     // order_index is deliberately NOT resequenced here: every reader sorts by
     // it, so gaps are harmless, and renumbering from overlapping deletes raced
     // on the unique (space_id, order_index) constraint. Reorder/repair compact it.
-    reply.send({ removedLinks: removedLinks ?? 0 })
-
     const spaceId = scene.space_id as string
     const sceneId = params.sceneId
+    const purge: PurgeSceneData = {
+      sceneId, spaceId, userId, uploadedUrl: uploadedUrl ?? null,
+      mediaRecord: mediaRecord ? { id: mediaRecord.id, storage_key: mediaRecord.storage_key ?? null, file_size_bytes: mediaRecord.file_size_bytes ?? null } : null,
+      storage: {
+        raw_image_url: scene.raw_image_url, original_raw_image_url: scene.original_raw_image_url,
+        thumbnail_url: scene.thumbnail_url, tile_manifest_url: scene.tile_manifest_url, tile_medium_manifest_url: scene.tile_medium_manifest_url,
+      },
+      snapshot,
+    }
+    // Undo: the files stay for TRASH_GRACE_MS and the rows ride in the job, so
+    // POST /scenes/:id/restore can bring it all back until then.
+    let undoable = false
+    if (fastify.uploadQueue && snapshot) {
+      try {
+        await fastify.uploadQueue.add(PURGE_SCENE_JOB, purge, {
+          jobId: purgeJobId(sceneId), delay: TRASH_GRACE_MS, attempts: 3,
+          backoff: { type: 'exponential', delay: 60_000 }, removeOnComplete: true,
+        })
+        undoable = true
+      } catch (err) {
+        fastify.log.warn(err, `Could not queue the delayed clean-up of scene ${sceneId}; cleaning up now`)
+      }
+    }
+
+    // The scene row is gone — that's all the editor needs to know. Everything
+    // below is cleanup (caches, and without the queue the files) that used to
+    // hold the response for ~2s and block deleting the next scene. It runs
+    // after the reply; each step is best-effort and logs its own failure.
+    //
+    // order_index is deliberately NOT resequenced here: every reader sorts by
+    // it, so gaps are harmless, and renumbering from overlapping deletes raced
+    // on the unique (space_id, order_index) constraint. Reorder/repair compact it.
+    reply.send({ removedLinks: removedLinks ?? 0, undoable, undoMinutes: undoable ? TRASH_GRACE_MS / 60_000 : 0 })
+
     void (async () => {
       // Public tour cache first: it's what visitors see.
       await invalidateSpaceCache(fastify, spaceId).catch(() => {})
-
-      // A copy of this scene in another tour ("Add to existing tour") shares its files.
-      const prefixes = sceneStoragePrefixes(spaceId, scene as any)
-      const shared = await filesStillUsed(
-        fastify.supabase as any, prefixes,
-        mediaRecord?.storage_key ? [mediaRecord.storage_key] : [],
-        mediaRecord ? [mediaRecord.id] : [], fastify.log,
-      )
-      const keepUpload = !!mediaRecord?.storage_key && shared.has(mediaRecord.storage_key)
-
-      if (mediaRecord && keepUpload && uploadedUrl) {
-        // Hand the upload row to a tour that still shows it, so storage stays counted
-        // and deleting that copy later frees the file.
-        try {
-          const { data: heir } = await fastify.supabase
-            .from('scenes').select('space_id')
-            .or(`raw_image_url.eq."${uploadedUrl}",original_raw_image_url.eq."${uploadedUrl}"`)
-            .limit(1).maybeSingle()
-          if (heir?.space_id) {
-            await fastify.supabase.from('property_media').update({ property_id: heir.space_id }).eq('id', mediaRecord.id)
-          }
-        } catch (err) {
-          fastify.log.warn(err, `Could not hand over the upload of scene ${sceneId}`)
-        }
-      } else if (mediaRecord) {
-        try {
-          await fastify.supabase.from('property_media').delete().eq('id', mediaRecord.id)
-          if (mediaRecord.file_size_bytes) {
-            await fastify.supabase.rpc('decrement_storage_usage', { u_id: userId, bytes: Number(mediaRecord.file_size_bytes) })
-          }
-        } catch (err) {
-          fastify.log.error(err, `Failed to release storage for scene ${sceneId}`)
-        }
-      }
-
-      // Bust billing cache so next quota check sees the freed storage
-      if ((fastify as any).redis) {
-        await (fastify as any).redis.del(`billing:status:${userId}`).catch(() => {})
-        await purgeSceneTiles(fastify, sceneId)
-      }
-
-      // Clean up R2: tiles directory + original panorama
-      const bucketName = process.env.R2_BUCKET_NAME
-      if (!bucketName) return
-      // A scene moved from another tour keeps its files in that tour's folder.
-      for (const tilesPrefix of prefixes) {
-        if (shared.has(tilesPrefix)) continue
-        try {
-          // Paged: AI-edited scenes keep one tile set per version, easily >1000 objects
-          let token: string | undefined
-          do {
-            const listed = await fastify.s3.send(new ListObjectsV2Command({ Bucket: bucketName, Prefix: tilesPrefix, ContinuationToken: token }))
-            const objects = (listed.Contents ?? []).filter(o => o.Key).map(o => ({ Key: o.Key as string }))
-            if (objects.length > 0) {
-              await fastify.s3.send(new DeleteObjectsCommand({ Bucket: bucketName, Delete: { Objects: objects } }))
-            }
-            token = listed.IsTruncated ? listed.NextContinuationToken : undefined
-          } while (token)
-        } catch (err) {
-          fastify.log.error(err, `Failed to delete R2 tiles for scene ${sceneId}`)
-        }
-      }
-      if (mediaRecord?.storage_key && !keepUpload) {
-        try {
-          await fastify.s3.send(new DeleteObjectCommand({ Bucket: bucketName, Key: mediaRecord.storage_key }))
-        } catch (err) {
-          fastify.log.error(err, `Failed to delete R2 panorama for scene ${sceneId}`)
-        }
-      }
+      await purgeSceneTiles(fastify, sceneId)
+      if (undoable) return
+      await purgeDeletedScene({
+        supabase: fastify.supabase, s3: fastify.s3, log: fastify.log,
+        delCache: (fastify as any).redis ? (k: string) => (fastify as any).redis.del(k) : undefined,
+      }, purge)
     })().catch(err => fastify.log.error(err, `Scene ${sceneId} post-delete cleanup failed`))
 
     return reply
+  })
+
+  // ── UNDO A SCENE DELETE ───────────────────────────────────
+  // Within TRASH_GRACE_MS of the delete: takes the delayed clean-up job off the
+  // queue and puts the scene, its hotspots, the arrows that led to it and its
+  // highlights back, with their own ids.
+  fastify.post('/scenes/:sceneId/restore', {
+    preHandler: [fastify.authenticate],
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const userId = (req.user as any).sub
+    const params = parseWithSchema(reply, sceneParamsSchema, (req as any).params)
+    if (!params) return
+    const gone = () => reply.code(410).send({ statusMessage: 'This scene can no longer be brought back.' })
+    if (!fastify.uploadQueue) return gone()
+    const job: any = await fastify.uploadQueue.getJob(purgeJobId(params.sceneId))
+    const data = job?.data as PurgeSceneData | undefined
+    if (!job || !data?.snapshot) return gone()
+    if (data.userId !== userId) return reply.code(404).send({ statusMessage: 'Scene not found' })
+    const state = await job.getState()
+    if (state !== 'delayed' && state !== 'waiting') return gone()
+    const { data: space } = await fastify.supabase.from('properties').select('id').eq('id', data.spaceId).eq('user_id', userId).maybeSingle()
+    if (!space) return gone()
+    try {
+      await job.remove()
+    } catch {
+      return gone() // the clean-up has just started
+    }
+    try {
+      const scene = await restoreSceneRows(fastify.supabase, data.snapshot, fastify.log)
+      await invalidateSpaceCache(fastify, data.spaceId).catch(() => {})
+      return reply.send({ scene })
+    } catch (err) {
+      fastify.log.error(err, `Could not restore scene ${params.sceneId}`)
+      // Put the clean-up back so the files aren't left behind for ever.
+      await fastify.uploadQueue.add(PURGE_SCENE_JOB, data, {
+        jobId: purgeJobId(params.sceneId), delay: 60_000, attempts: 3,
+        backoff: { type: 'exponential', delay: 60_000 }, removeOnComplete: true,
+      }).catch(() => {})
+      return reply.code(500).send({ statusMessage: 'The scene could not be brought back.' })
+    }
   })
 
   // ── REPAIR SPACE ──────────────────────────────────────────

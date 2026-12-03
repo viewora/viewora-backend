@@ -23,6 +23,7 @@ import {
 import { expireStaleSubscriptions } from './utils/subscription-expiry.js'
 import { initSentry } from './utils/sentry.js'
 import { analyseMapScene } from './utils/mapIntelligence.js'
+import { PURGE_SCENE_JOB, purgeDeletedScene, type PurgeSceneData } from './utils/sceneTrash.js'
 
 dotenv.config()
 void initSentry()
@@ -86,6 +87,15 @@ async function processUploadJob(job: any) {
   if (job.name === 'expire-subscriptions') {
     const expired = await expireStaleSubscriptions(fastify.supabase)
     fastify.log.info({ expired }, 'Subscription expiry sweep complete')
+    return
+  }
+
+  // A deleted scene whose undo time ran out: free its files and storage.
+  if (job.name === PURGE_SCENE_JOB) {
+    const result = await purgeDeletedScene({
+      supabase: fastify.supabase, s3: fastify.s3, log: fastify.log, delCache: (k: string) => redis.del(k),
+    }, job.data as PurgeSceneData)
+    fastify.log.info({ sceneId: job.data?.sceneId, result }, '[purge-scene] done')
     return
   }
 
