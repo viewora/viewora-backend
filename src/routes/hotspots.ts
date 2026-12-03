@@ -50,6 +50,8 @@ export const HotspotContentSchema = z.object({
   // and its accent, a named swatch like nav_color.
   card_style: z.enum(['reveal', 'bubble', 'note', 'flip', 'tip']).optional(),
   card_color: z.enum(['red', 'white', 'charcoal', 'blue', 'green', 'amber']).optional(),
+  // info only: a YouTube video played full screen from the card (never autoplayed in the scene).
+  video_url: z.string().max(300).regex(/^https:\/\/(www\.|m\.)?(youtube\.com\/(watch\?(.*&)?v=|embed\/|shorts\/)|youtu\.be\/)[\w-]{11}/, 'a YouTube link').optional(),
   // ── Land ──
   // zone = estate/phase outline; road may carry a 2+ point path drawn as a ground arrow.
   // ── Highlights ── object / area: an outlined thing in the scene that opens

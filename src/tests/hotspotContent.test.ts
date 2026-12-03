@@ -55,3 +55,12 @@ test('info card look: the five styles and named colours pass, anything else is r
   assert.equal(HotspotContentSchema.safeParse({ card_style: 'spin' }).success, false)
   assert.equal(HotspotContentSchema.safeParse({ card_style: 'reveal', card_color: '#ff0000' }).success, false)
 })
+
+test('info card video: YouTube links pass, other sites are refused', () => {
+  for (const video_url of ['https://www.youtube.com/watch?v=dQw4w9WgXcQ', 'https://youtu.be/dQw4w9WgXcQ', 'https://youtube.com/shorts/dQw4w9WgXcQ', 'https://m.youtube.com/watch?feature=x&v=dQw4w9WgXcQ']) {
+    assert.equal(HotspotContentSchema.safeParse({ video_url }).success, true, video_url)
+  }
+  for (const video_url of ['https://vimeo.com/123', 'http://youtu.be/dQw4w9WgXcQ', 'javascript:alert(1)', 'https://evil.com/youtube.com/watch?v=dQw4w9WgXcQ']) {
+    assert.equal(HotspotContentSchema.safeParse({ video_url }).success, false, video_url)
+  }
+})

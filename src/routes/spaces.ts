@@ -554,19 +554,20 @@ export default async function (fastify: FastifyInstance) {
     return reply.code(204).send()
   })
 
-  // LOGO upload — returns a presigned PUT URL; client PUTs the file, then PATCHes /spaces/:id with logo_url
-  fastify.post('/:id/logo-url', { preHandler: fastify.authenticate }, async (request, reply) => {
+  // Image uploads (logo, hotspot pictures) — a presigned PUT URL; the client PUTs
+  // the file, then saves the returned publicUrl where it belongs.
+  async function presignSpaceImage(request: any, reply: any, folder: 'logo' | 'hotspot-images', types: readonly [string, ...string[]]) {
     const user = request.user as any
     const userId = user.sub
     const params = parseWithSchema(reply, idParamsSchema, request.params)
     if (!params) return
     const { id } = params
 
-    const logoUploadBodySchema = z.object({
+    const uploadBodySchema = z.object({
       fileName: z.string().trim().min(1).max(255),
-      contentType: z.enum(['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml']),
+      contentType: z.enum(types),
     })
-    const body = parseWithSchema(reply, logoUploadBodySchema, request.body)
+    const body = parseWithSchema(reply, uploadBodySchema, request.body)
     if (!body) return
 
     const { data: space } = await fastify.supabase
@@ -583,7 +584,7 @@ export default async function (fastify: FastifyInstance) {
 
     const rawExt = (body.fileName.split('.').pop() ?? '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8)
     const fileExt = rawExt || 'jpg'
-    const objectKey = `spaces/${id}/logo/${Date.now()}-${Math.random().toString(36).substring(2, 8)}.${fileExt}`
+    const objectKey = `spaces/${id}/${folder}/${Date.now()}-${Math.random().toString(36).substring(2, 8)}.${fileExt}`
 
     const command = new PutObjectCommand({
       Bucket: bucketName,
@@ -601,7 +602,15 @@ export default async function (fastify: FastifyInstance) {
       fastify.log.error(err)
       return reply.code(500).send({ statusMessage: 'Failed to generate upload URL' })
     }
-  })
+  }
+
+  // LOGO upload
+  fastify.post('/:id/logo-url', { preHandler: fastify.authenticate }, (request, reply) =>
+    presignSpaceImage(request, reply, 'logo', ['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml']))
+
+  // A picture for an info hotspot's card (no SVG: it is shown full screen too).
+  fastify.post('/:id/hotspot-image-url', { preHandler: fastify.authenticate }, (request, reply) =>
+    presignSpaceImage(request, reply, 'hotspot-images', ['image/jpeg', 'image/png', 'image/webp']))
 
   // UPDATE viewer settings (property_360_settings)
   fastify.patch('/:id/settings', { preHandler: fastify.authenticate }, async (request, reply) => {
