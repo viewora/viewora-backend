@@ -1,5 +1,9 @@
 import { FastifyInstance } from 'fastify'
+import { HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
+import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
+import { checkFileSizeLimit, checkStorageQuota } from '../utils/quotas.js'
 import { parseWithSchema } from '../utils/validation.js'
 import { checkUserQuota } from '../utils/quotas.js'
 import { invalidateSpaceCache } from '../utils/cache.js'
@@ -23,6 +27,34 @@ const angle = z.number().finite().min(-20).max(20)
 // Where to look: radians as PSV reports them; zoom = PSV level 0 (wide) – 100 (closest), absent = wide.
 const View = z.object({ yaw: angle, pitch: angle, zoom: z.number().min(0).max(100).optional() })
 
+/** Where journey videos live: uploads through /spaces/:id/journey-videos (the viewer's CSP allows only this). */
+export function journeyVideoUrlPattern(mediaDomain = process.env.MEDIA_DOMAIN || 'https://media.viewora.software') {
+  const host = mediaDomain.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`^${host}/spaces/[0-9a-f-]{36}/journey-videos/[\\w-]+\\.(mp4|webm)$`)
+}
+
+export const JourneyVideo = z.object({
+  url: z.string().max(300).refine(u => journeyVideoUrlPattern().test(u), 'a video uploaded to this tour'),
+  /** Shown on the player while it plays ("The consultation"). */
+  title: z.string().trim().max(80).optional(),
+  /** Its length, read by the editor on upload (for the running time). */
+  duration_ms: z.number().int().min(0).max(30 * 60_000).optional(),
+  /** Turn the video so its front faces this way (radians), when it was filmed facing elsewhere. */
+  yaw_offset: angle.optional(),
+})
+
+export const JourneyChoice = z.object({
+  prompt: z.string().trim().min(1).max(120),
+  options: z.array(z.object({
+    id: localId,
+    label: z.string().trim().min(1).max(48),
+    /** Go to this step of the same visit … */
+    step_id: localId.nullable().optional(),
+    /** … or start this other visit of the same tour. */
+    journey_id: z.string().uuid().nullable().optional(),
+  })).min(1).max(4),
+})
+
 export const JourneyStep = z.object({
   id: localId,
   title: z.string().trim().max(80),
@@ -41,8 +73,21 @@ export const JourneyStep = z.object({
     pin: z.object({ label: z.string().trim().max(40).optional(), yaw: angle.optional(), pitch: angle.optional() }).nullable().optional(),
     /** An Object Spotlight in this step's photo (its key), played after the line: it opens, reads, closes, and the visit carries on. */
     spotlight: z.string().regex(/^[a-z0-9][a-z0-9-]{0,59}$/).nullable().optional(),
+    /** A 360° video played right after the line, in place of the photo, then back to it. Our own uploads only. */
+    video: JourneyVideo.nullable().optional(),
   })).max(MAX_SENTENCES),
+  /** Asked once the step's lines are done: each answer goes to a step of this visit or starts another visit. */
+  choice: JourneyChoice.nullable().optional(),
 })
+
+const VIDEO_TYPES = { 'video/mp4': 'mp4', 'video/webm': 'webm' } as const
+export const VideoUploadBody = z.object({
+  contentType: z.enum(['video/mp4', 'video/webm']),
+  fileSize: z.number().int().min(1),
+})
+export const VideoConfirmBody = z.object({ key: z.string().max(200) })
+export const journeyVideoKeyPattern = (spaceId: string) =>
+  new RegExp(`^spaces/${spaceId}/journey-videos/[0-9a-f-]{36}\\.(mp4|webm)$`)
 
 export const CreateJourneyBody = z.object({
   title: z.string().trim().min(1).max(80).optional(),
@@ -182,6 +227,65 @@ export default async function journeyRoutes(fastify: FastifyInstance) {
     if (error) return reply.code(500).send({ statusMessage: 'Failed to delete the journey' })
     await invalidateSpaceCache(fastify, owned.space_id)
     return reply.code(204).send()
+  })
+
+  // ── VIDEO: a 360° clip for a line (photo → video → photo) ──────────────
+  // 1. upload-url: a presigned PUT for exactly `fileSize` bytes (the size is
+  //    signed, so a bigger file is refused by storage), after the plan's
+  //    per-file and storage limits. 2. confirm: the file is really there; it
+  //    counts toward storage from then on, and its public URL goes in the line.
+  fastify.post('/spaces/:spaceId/journey-videos/upload-url', {
+    preHandler: [fastify.authenticate],
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const userId = (req.user as any).sub
+    const params = parseWithSchema(reply, spaceParams, (req as any).params)
+    if (!params) return
+    const body = parseWithSchema(reply, VideoUploadBody, req.body ?? {})
+    if (!body) return
+    if (!(await ownsSpace(params.spaceId, userId))) return reply.code(404).send({ statusMessage: 'Space not found' })
+    const { plan, canWrite, isGrace } = await checkUserQuota(fastify, userId)
+    if (isGrace || !canWrite) return reply.code(403).send({ statusMessage: QUOTA_MESSAGE })
+    if (!checkFileSizeLimit(plan, body.fileSize)) return reply.code(413).send({ statusMessage: 'That video is larger than your plan allows for one upload.' })
+    if (!(await checkStorageQuota(fastify, userId, body.fileSize, plan))) {
+      return reply.code(403).send({ statusMessage: 'Your storage is full. Remove something or upgrade your plan.' })
+    }
+    const bucket = process.env.R2_BUCKET_NAME
+    if (!bucket) return reply.code(500).send({ statusMessage: 'Storage configuration error' })
+    const key = `spaces/${params.spaceId}/journey-videos/${randomUUID()}.${VIDEO_TYPES[body.contentType]}`
+    try {
+      const uploadUrl = await getSignedUrl(fastify.s3, new PutObjectCommand({
+        Bucket: bucket, Key: key, ContentType: body.contentType, ContentLength: body.fileSize,
+        CacheControl: 'public, max-age=31536000, immutable',
+      }), { expiresIn: 1800 })
+      return reply.send({ uploadUrl, key })
+    } catch (err) {
+      fastify.log.error(err)
+      return reply.code(500).send({ statusMessage: 'Failed to generate upload URL' })
+    }
+  })
+
+  fastify.post('/spaces/:spaceId/journey-videos/confirm', {
+    preHandler: [fastify.authenticate],
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const userId = (req.user as any).sub
+    const params = parseWithSchema(reply, spaceParams, (req as any).params)
+    if (!params) return
+    const body = parseWithSchema(reply, VideoConfirmBody, req.body ?? {})
+    if (!body) return
+    if (!(await ownsSpace(params.spaceId, userId))) return reply.code(404).send({ statusMessage: 'Space not found' })
+    if (!journeyVideoKeyPattern(params.spaceId).test(body.key)) return reply.code(400).send({ statusMessage: 'That upload is not for this tour.' })
+    let size = 0
+    try {
+      const head: any = await fastify.s3.send(new HeadObjectCommand({ Bucket: process.env.R2_BUCKET_NAME!, Key: body.key }))
+      size = Number(head?.ContentLength ?? 0)
+    } catch {
+      return reply.code(400).send({ statusMessage: 'The video has not finished uploading. Try again.' })
+    }
+    if (size > 0) await fastify.supabase.rpc('increment_storage_usage', { u_id: userId, bytes: size })
+    const url = `${process.env.MEDIA_DOMAIN || 'https://media.viewora.software'}/${body.key}`
+    return reply.send({ url, size })
   })
 
   // ── NARRATION: record a voice for every line that needs one ───────────

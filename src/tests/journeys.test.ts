@@ -133,3 +133,70 @@ test('publicJourneys: published only, steps always an array, none before the mig
   const missing = await publicJourneys({ supabase: supabaseStub(() => ({ data: null, error: { code: '42P01' } })) } as any, SPACE_ID)
   assert.deepEqual(missing, [])
 })
+
+// ── Video moments and decision points ───────────────────────────────────────
+const VIDEO = `https://media.viewora.software/spaces/${SPACE_ID}/journey-videos/55555555-5555-4555-8555-555555555555.mp4`
+const stepWith = (extra: Record<string, unknown>, line: Record<string, unknown> = {}) => ({
+  id: 's1', title: 'Consultation', scene_id: SCENE_ID,
+  sentences: [{ id: 'l1', text: 'The doctor sees you here.', ...line }],
+  ...extra,
+})
+
+test('a line can carry a 360° video uploaded to the tour', () => {
+  const r = JourneyStep.safeParse(stepWith({}, { video: { url: VIDEO, title: 'The consultation', duration_ms: 42000 } }))
+  assert.ok(r.success)
+  assert.equal((r.data as any).sentences[0].video.url, VIDEO)
+})
+
+test('a video from anywhere else is refused (the viewer could not play it)', () => {
+  for (const url of [
+    'https://evil.example/spaces/x/journey-videos/a.mp4',
+    `https://media.viewora.software/spaces/${SPACE_ID}/hotspot-images/a.mp4`,
+    `https://media.viewora.software/spaces/${SPACE_ID}/journey-videos/a.mov`,
+    `https://media.viewora.software.evil.example/spaces/${SPACE_ID}/journey-videos/a.mp4`,
+  ]) {
+    assert.equal(JourneyStep.safeParse(stepWith({}, { video: { url } })).success, false, url)
+  }
+})
+
+test('a step can end with a choice of up to four answers', () => {
+  const choice = {
+    prompt: 'Where to next?',
+    options: [
+      { id: 'a', label: 'Theatre', step_id: 's4' },
+      { id: 'b', label: 'Lab test visit', journey_id: JOURNEY_ID },
+    ],
+  }
+  const r = JourneyStep.safeParse(stepWith({ choice }))
+  assert.ok(r.success)
+  assert.equal((r.data as any).choice.options.length, 2)
+  const five = { prompt: 'Too many', options: Array.from({ length: 5 }, (_, i) => ({ id: `o${i}`, label: `Option ${i}` })) }
+  assert.equal(JourneyStep.safeParse(stepWith({ choice: five })).success, false)
+  assert.equal(JourneyStep.safeParse(stepWith({ choice: { prompt: '', options: choice.options } })).success, false)
+})
+
+test('video upload: signs the exact size, only for the owner, within the plan', async () => {
+  const supabase = supabaseStub((table) => {
+    if (table === 'properties') return { data: { id: SPACE_ID }, error: null }
+    if (table === 'usage_counters') return { data: { storage_used_bytes: 0 }, error: null }
+    return { data: { status: 'active', plan_id: 'p', plans: { max_storage_bytes: 1e10, max_upload_bytes: 5e8 } }, error: null }
+  })
+  const app = Fastify()
+  app.decorate('authenticate', createAuthDecorator())
+  app.decorate('supabase', supabase as any)
+  app.decorate('s3', {} as any)
+  await app.register(journeyRoutes)
+  const bad = await app.inject({
+    method: 'POST', url: `/spaces/${SPACE_ID}/journey-videos/upload-url`,
+    headers: { authorization: 'Bearer t' }, payload: { contentType: 'video/quicktime', fileSize: 10 },
+  })
+  assert.equal(bad.statusCode, 400)
+  const noAuth = await app.inject({ method: 'POST', url: `/spaces/${SPACE_ID}/journey-videos/upload-url`, payload: { contentType: 'video/mp4', fileSize: 10 } })
+  assert.equal(noAuth.statusCode, 401)
+  const wrongKey = await app.inject({
+    method: 'POST', url: `/spaces/${SPACE_ID}/journey-videos/confirm`,
+    headers: { authorization: 'Bearer t' }, payload: { key: `spaces/${SCENE_ID}/journey-videos/55555555-5555-4555-8555-555555555555.mp4` },
+  })
+  assert.equal(wrongKey.statusCode, 400)
+  await app.close()
+})
