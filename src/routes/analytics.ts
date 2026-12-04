@@ -335,7 +335,7 @@ export default async function (fastify: FastifyInstance) {
       return reply.code(500).send({ statusMessage: 'Failed to fetch insights' })
     }
     const journeys: JourneyInfo[] = (journeysRes.data || []).map((j: any) => ({
-      id: j.id, title: j.title, steps: Array.isArray(j.steps) ? j.steps.map((s: any) => ({ title: String(s?.title ?? '') })) : [],
+      id: j.id, title: j.title, steps: Array.isArray(j.steps) ? j.steps.map((s: any) => ({ title: String(s?.title ?? ''), choice: s?.choice ?? null })) : [],
     }))
     const sceneNames = placeNames((scenesRes.data || []) as any[], (journeysRes.data || []) as any[])
     return reply.send({ enabled: true, ...summarizeVisits((eventsRes.data || []) as VisitEventRow[], journeys, sceneNames, query.days) })

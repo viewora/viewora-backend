@@ -167,3 +167,25 @@ test("photos are named as the tour's area list names them", async () => {
   assert.equal(names.get(LAB), 'Lab photo')
   assert.equal(names.get('x'), 'Untitled photo')
 })
+
+test('videos: plays once per session, median share watched; choices: picks per answer', () => {
+  const J = '44444444-4444-4444-8444-444444444444'
+  const row = (session: string, event: string, step: number, value: number) =>
+    ({ space_id: 's', visitor_id: `v-${session}`, session_id: session, event, journey_id: J, step, value, created_at: '2026-12-01T10:00:00Z' })
+  const out = summarizeVisits([
+    row('a', 'visit_start', 0, 0),
+    row('a', 'video_watch', 1, 40), row('a', 'video_watch', 1, 100), // watched again to the end: 100
+    row('b', 'video_watch', 1, 20),
+    row('c', 'video_watch', 1, 60),
+    row('a', 'choice_made', 2, 1), row('b', 'choice_made', 2, 1), row('c', 'choice_made', 2, 0),
+    row('a', 'choice_made', 2, 1), // the same pick twice in one session counts once
+  ] as any, [{
+    id: J, title: 'Outpatient', steps: [
+      { title: 'Arrival' }, { title: 'Consultation' },
+      { title: 'Next', choice: { prompt: 'Where to next?', options: [{ label: 'Pharmacy' }, { label: 'Lab' }] } },
+    ],
+  }], new Map(), 7, new Date('2026-12-02T00:00:00Z'))
+  const v = out.visits[0]!
+  assert.deepEqual(v.videos, [{ step: 1, title: 'Consultation', plays: 3, medianWatched: 0.6 }])
+  assert.deepEqual(v.choices, [{ step: 2, prompt: 'Where to next?', options: [{ label: 'Pharmacy', picks: 1 }, { label: 'Lab', picks: 2 }] }])
+})

@@ -13,6 +13,9 @@ export const VISIT_EVENTS = [
   'visit_start', 'step_reached', 'visit_complete', 'visit_exit',
   'area_open', 'area_complete',
   'route_start', 'route_arrive',
+  // A step's 360° video: how much was watched (value = percent, 0–100), and a
+  // step's question: which answer was picked (value = its position).
+  'video_watch', 'choice_made',
 ] as const
 export type VisitEventName = typeof VISIT_EVENTS[number]
 
@@ -29,7 +32,11 @@ export interface VisitEventRow {
   created_at: string
 }
 
-export interface JourneyInfo { id: string; title: string; steps: { title: string }[] }
+export interface JourneyInfo {
+  id: string
+  title: string
+  steps: { title: string; choice?: { prompt?: string; options?: { label?: string }[] } | null }[]
+}
 
 export interface VisitInsights {
   sessions: number
@@ -53,6 +60,10 @@ export interface VisitInsights {
     steps: { title: string; reached: number }[]
     /** The step most early leavers left at (null: nobody left early). */
     topExitStep: number | null
+    /** Steps with a 360° video: sessions that played it, and the median share watched (0–1). */
+    videos: { step: number; title: string; plays: number; medianWatched: number | null }[]
+    /** Steps that ask a question: how many sessions picked each answer. */
+    choices: { step: number; prompt: string; options: { label: string; picks: number }[] }[]
   }[]
   areas: { scene_id: string; title: string; opens: number; completes: number }[]
   scenes: { scene_id: string; title: string; views: number }[]
@@ -128,6 +139,10 @@ export function summarizeVisits(
   const routeAsks = new PerSession()
   const routeArrived = new PerSession()
   const routeOf = new Map<string, { from: string | null; to: string }>()
+  // Per journey:step, each session's best share watched (a replay doesn't add a play).
+  const watched = new Map<string, Map<string, number>>()
+  // Per journey:step:answer, sessions that picked it (the last pick counts once per answer).
+  const picks = new PerSession()
   // A route_arrive only counts for the route that session last asked for.
   const lastRoute = new Map<string, string>()
 
@@ -190,6 +205,17 @@ export function summarizeVisits(
           guided.add(s)
         }
         break
+      case 'video_watch':
+        if (r.journey_id && typeof r.step === 'number' && typeof r.value === 'number') {
+          const k = `${r.journey_id}:${r.step}`
+          const per = watched.get(k) ?? new Map<string, number>()
+          per.set(s, Math.max(per.get(s) ?? 0, Math.min(100, Math.max(0, r.value))))
+          watched.set(k, per)
+        }
+        break
+      case 'choice_made':
+        if (r.journey_id && typeof r.step === 'number' && typeof r.value === 'number') picks.add(`${r.journey_id}:${r.step}:${r.value}`, s)
+        break
       case 'route_arrive': {
         const key = lastRoute.get(s)
         if (key && r.scene_id && routeOf.get(key)?.to === r.scene_id) routeArrived.add(key, s)
@@ -230,6 +256,20 @@ export function summarizeVisits(
       medianMs: median(finishMs.get(id) ?? []),
       steps: stepTitles.map((title, i) => ({ title, reached: reached.count(`${id}:${i}`) })),
       topExitStep,
+      videos: [...watched].filter(([k]) => k.startsWith(`${id}:`)).map(([k, per]) => {
+        const step = Number(k.slice(id.length + 1))
+        const m = median([...per.values()])
+        return { step, title: stepTitles[step] ?? `Step ${step + 1}`, plays: per.size, medianWatched: m === null ? null : m / 100 }
+      }).sort((a, b) => a.step - b.step),
+      choices: (j?.steps ?? []).flatMap((x, step) => {
+        const opts = Array.isArray(x.choice?.options) ? x.choice!.options! : []
+        if (!opts.length) return []
+        return [{
+          step,
+          prompt: String(x.choice?.prompt ?? '').trim() || stepTitles[step]!,
+          options: opts.map((o, i) => ({ label: String(o?.label ?? '').trim() || `Answer ${i + 1}`, picks: picks.count(`${id}:${step}:${i}`) })),
+        }]
+      }),
     }
   }).filter(v => v.starts > 0 || known.has(v.journey_id))
     .sort((a, b) => b.starts - a.starts)
