@@ -172,7 +172,9 @@ test('a step can end with a choice of up to four answers', () => {
   assert.equal((r.data as any).choice.options.length, 2)
   const five = { prompt: 'Too many', options: Array.from({ length: 5 }, (_, i) => ({ id: `o${i}`, label: `Option ${i}` })) }
   assert.equal(JourneyStep.safeParse(stepWith({ choice: five })).success, false)
-  assert.equal(JourneyStep.safeParse(stepWith({ choice: { prompt: '', options: choice.options } })).success, false)
+  // Still being written: saved as it is (the app won't publish it like that).
+  assert.equal(JourneyStep.safeParse(stepWith({ choice: { prompt: '', options: [{ id: 'a', label: '', step_id: null }] } })).success, true)
+  assert.equal(JourneyStep.safeParse(stepWith({ choice: { prompt: 'No answers', options: [] } })).success, false)
 })
 
 test('video upload: signs the exact size, only for the owner, within the plan', async () => {

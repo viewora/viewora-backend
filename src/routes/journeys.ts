@@ -43,11 +43,13 @@ export const JourneyVideo = z.object({
   yaw_offset: angle.optional(),
 })
 
+// Wording may be empty while it is being written (the editor saves as you
+// type); the app's checks stop a visit going live with an empty one.
 export const JourneyChoice = z.object({
-  prompt: z.string().trim().min(1).max(120),
+  prompt: z.string().trim().max(120),
   options: z.array(z.object({
     id: localId,
-    label: z.string().trim().min(1).max(48),
+    label: z.string().trim().max(48),
     /** Go to this step of the same visit … */
     step_id: localId.nullable().optional(),
     /** … or start this other visit of the same tour. */
