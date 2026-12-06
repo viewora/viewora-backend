@@ -2,8 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { quoteSender } from '../email/index.js'
 
-test('quote emails default to quotes@ with no reply-to', () => {
-  assert.deepEqual(quoteSender({}), { from: 'Viewora Quotes <quotes@viewora.software>', replyTo: null })
+test('quote emails default to quotes@ with replies to sales@', () => {
+  assert.deepEqual(quoteSender({}), { from: 'Viewora Quotes <quotes@viewora.software>', replyTo: 'sales@viewora.software' })
 })
 
 test('quote sender and reply-to come from the environment', () => {
@@ -15,7 +15,7 @@ test('quote sender and reply-to come from the environment', () => {
 test('a malformed address falls back instead of breaking every send', () => {
   const s = quoteSender({ QUOTE_EMAIL_FROM: 'quotes at viewora', QUOTE_EMAIL_REPLY_TO: 'sales' })
   assert.equal(s.from, 'Viewora Quotes <quotes@viewora.software>')
-  assert.equal(s.replyTo, null)
+  assert.equal(s.replyTo, 'sales@viewora.software')
 })
 
 import { fastFill } from '../routes/quote.js'

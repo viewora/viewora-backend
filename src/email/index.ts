@@ -880,7 +880,8 @@ export function quoteSender(env: NodeJS.ProcessEnv = process.env): { from: strin
   const replyTo = (env.QUOTE_EMAIL_REPLY_TO ?? '').trim()
   return {
     from: from && looksLikeSender(from) ? from : 'Viewora Quotes <quotes@viewora.software>',
-    replyTo: replyTo && looksLikeSender(replyTo) ? replyTo : null,
+    // quotes@ has no inbox: replies must reach sales even before the variable is set
+    replyTo: replyTo && looksLikeSender(replyTo) ? replyTo : 'sales@viewora.software',
   }
 }
 
