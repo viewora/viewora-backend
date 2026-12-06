@@ -21,7 +21,8 @@ import {
   EDITABLE, VERSION_ON_EDIT, blankDraft, checkDoc, docFromEngine, firmTiers, formatKes, inQuietHours,
   linkExpiry, nairobiDate, nextDraft, recalc, sendBlocker, type QuoteDoc, type StaffRole,
 } from '../quote/desk.js'
-import { price } from '../quote/engine/price.js'
+import { priceBasket, MAX_BASKET_ITEMS } from '../quote/engine/basket.js'
+import { basketEntries, basketTitles } from '../quote/basketAnswers.js'
 import type { RateTable } from '../quote/engine/types.js'
 import { modules } from '../quote/modules/index.js'
 import { industryLabel } from '../quote/industries.js'
@@ -90,6 +91,7 @@ const lineSchema = z.object({
   unit: z.number().int().min(-100_000_000).max(100_000_000),
   tbc: z.boolean().default(false),
   note: z.string().trim().max(200).nullable().default(null),
+  item: z.number().int().min(1).max(MAX_BASKET_ITEMS).nullable().optional(),   // property in a multi-property quote
 })
 
 const quoteBody = z.object({
@@ -101,7 +103,7 @@ const quoteBody = z.object({
   options: z.array(z.object({
     tier: z.enum(['essential', 'standard', 'premium', 'estimate', 'draft']),
     selected: z.boolean(),
-    lines: z.array(lineSchema).max(40),
+    lines: z.array(lineSchema).max(150),   // up to 10 properties
   })).min(1).max(3),
 }).refine(b => new Set(b.options.map(o => (o.tier === 'estimate' || o.tier === 'draft' ? 'standard' : o.tier))).size === b.options.length,
   { message: 'Each option must be a different tier', path: ['options'] })
@@ -223,13 +225,11 @@ export default async function quoteDeskRoutes(fastify: FastifyInstance, opts: De
     if (latest) {
       doc = nextDraft(latest, { version: latest.version + 1, createdBy: me.id, validUntil })
     } else {
-      const module = ctx.moduleKey ? modules[ctx.moduleKey] : undefined
-      const result = module ? price(module, {
-        clientType: (ctx.clientType ?? undefined) as any, details: ctx.answers.details ?? {},
-        addons: ctx.answers.addons ?? {}, location: ctx.answers.location,
-      }, table) : null
+      // Every property on the request, priced the same way the form prices them
+      const entries = basketEntries({ moduleKey: ctx.moduleKey, clientType: (ctx.clientType ?? null) as any, answers: ctx.answers as any })
+      const result = entries.length ? priceBasket(entries, table) : null
       doc = result?.options.length
-        ? firmTiers(docFromEngine(result, { requestId: ctx.id, leadId: lead.id, version: 1, depositBp: table.settings.depositBp, validUntil, status: 'draft', createdBy: me.id }))
+        ? firmTiers(docFromEngine(result, { requestId: ctx.id, leadId: lead.id, version: 1, depositBp: table.settings.depositBp, validUntil, status: 'draft', createdBy: me.id, items: basketTitles(entries) }))
         : blankDraft({
           requestId: ctx.id, leadId: lead.id, version: 1, createdBy: me.id, validUntil, depositBp: table.settings.depositBp,
           vatCharged: table.settings.vat.enabled, vatRateBp: table.settings.vat.rateBp, rateTableId: table.id, rateTableVersion: table.version,

@@ -83,7 +83,17 @@ export function renderQuotePdf(quote: PublicQuote, opts: { whatsapp: string; str
     rule()
     doc.moveDown(0.4)
 
+    // Several properties: each one's lines under its own heading
+    const titles = new Map((quote.items ?? []).map(i => [i.item, i.title]))
+    let current: number | null | undefined
     for (const l of o.lines) {
+      if (titles.size && l.item && l.item !== current) {
+        current = l.item
+        ensure(34)
+        if (doc.y > head + 30) doc.moveDown(0.3)
+        doc.font('b').fontSize(9.5).fillColor(INK).text(`${l.item}. ${titles.get(l.item) ?? ''}`, M, doc.y, { width: W })
+        doc.moveDown(0.25)
+      }
       ensure(18)
       const y = doc.y
       doc.font('r').fontSize(9.5).fillColor(INK)

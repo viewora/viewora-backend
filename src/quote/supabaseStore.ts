@@ -167,7 +167,7 @@ export function supabaseStore(db: SupabaseClient): QuoteStore {
       // A price the visitor saw counts as sent; a custom draft waits for staff.
       const doc = docFromEngine(result, {
         requestId, leadId: null, version: 0, depositBp: opts.depositBp, validUntil: opts.validUntil,
-        status: result.mode === 'custom' ? 'draft' : 'sent',
+        status: result.mode === 'custom' ? 'draft' : 'sent', items: opts.items,
       })
       const { data, error } = await db.rpc('qe_desk_save_quote', { p_doc: doc, p_trace: result, p_actor: null, p_action: 'created_by_form', p_reason: null })
       fail(error, 'save quote')

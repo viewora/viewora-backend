@@ -16,6 +16,7 @@ export interface DocLine {
   amount: number            // always qty × unit, recomputed here
   tbc: boolean              // price still to be confirmed (far travel)
   note: string | null
+  item?: number | null      // the property it belongs to in a multi-property quote (1-based)
 }
 
 export interface DocOption {
@@ -63,6 +64,8 @@ export interface QuoteDoc {
   baseline: Partial<Record<Tier, Baseline>>
   warnings: Warning[]
   options: DocOption[]
+  // Headings for the properties of a multi-property quote; empty for one property
+  items?: Array<{ item: number; title: string }>
 }
 
 export const EDITABLE: QuoteStatus[] = ['draft', 'needs_approval']
@@ -112,6 +115,7 @@ export function baselineOf(result: Pick<PriceResult, 'options'>): Partial<Record
 export function docFromEngine(result: PriceResult, opts: {
   requestId: string; leadId: string | null; version: number; depositBp: number; validUntil: string | null
   status: QuoteStatus; createdBy?: string | null
+  items?: Array<{ item: number; title: string }>
 }): QuoteDoc {
   return recalc({
     id: null, requestId: opts.requestId, leadId: opts.leadId, version: opts.version, supersedesId: null,
@@ -121,9 +125,10 @@ export function docFromEngine(result: PriceResult, opts: {
     rateTableId: result.rateTableId, rateTableVersion: result.rateTableVersion,
     createdBy: opts.createdBy ?? null, createdAt: null, sentAt: null, viewedAt: null,
     baseline: baselineOf(result), warnings: result.warnings,
+    ...(opts.items?.length ? { items: opts.items } : {}),
     options: result.options.map(o => ({
       tier: o.tier, selected: o.tier === 'standard' || result.options.length === 1,
-      lines: o.lines.map(l => ({ key: l.key, kind: l.kind, label: l.label, qty: l.qty, unit: l.unit, amount: l.amount, tbc: !!l.tbc, note: l.note ?? null })),
+      lines: o.lines.map(l => ({ key: l.key, kind: l.kind, label: l.label, qty: l.qty, unit: l.unit, amount: l.amount, tbc: !!l.tbc, note: l.note ?? null, ...(l.item ? { item: l.item } : {}) })),
       subtotal: 0, discount: 0, discountBp: 0, net: 0, vat: 0, total: 0, deposit: 0,
     })),
   })

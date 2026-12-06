@@ -25,6 +25,23 @@ export function answersView(request: Record<string, any>, itemLabel: (key: strin
     const parts = [loc.town, loc.lat !== undefined && loc.lng !== undefined ? `pin ${loc.lat}, ${loc.lng}` : null].filter(Boolean)
     rows.push({ label: 'Where', value: parts.join(' · ') })
   }
+  // Properties after the first (Phase B), one row each: "Property 2", "Hotels and lodges: Hotel · 50 rooms · Extras … · Naivasha"
+  ;(Array.isArray(a.items) ? a.items : []).forEach((it: any, i: number) => {
+    const m = modules[it?.moduleKey]
+    const answers = (m?.questions ?? []).flatMap(q => {
+      const v = it.details?.[q.id]
+      if (v === undefined || v === null || v === '') return []
+      return [q.options?.find(o => o.value === String(v))?.label ?? (typeof v === 'boolean' ? (v ? 'Yes' : 'No') : `${q.label} ${v}`)]
+    })
+    const extras = Object.entries(it.addons ?? {}) as Array<[string, number]>
+    const where = it.location ? it.location.town ?? `pin ${it.location.lat}, ${it.location.lng}` : 'same place as the one before'
+    rows.push({
+      label: `Property ${i + 2}`,
+      value: [m?.label ?? it?.moduleKey ?? 'Unknown', ...answers,
+        extras.length ? `Extras: ${extras.map(([k, n]) => (n > 1 ? `${itemLabel(k)} × ${n}` : itemLabel(k))).join(', ')}` : null, where]
+        .filter(Boolean).join(' · '),
+    })
+  })
   if (a.timing) rows.push({ label: 'When', value: TIMING_LABELS[a.timing] ?? a.timing })
   if (a.note) rows.push({ label: 'Note', value: a.note })
   return rows

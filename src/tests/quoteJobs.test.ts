@@ -150,7 +150,7 @@ async function setup(opts: { paymentsOn?: boolean; at?: string } = {}) {
     assert.equal(sent.statusCode, 200, sent.body)
     return { quote, token: tokens.at(-1)! }
   }
-  return { fastify, store, jobs, paystack, events, emails, call, pub, quoted, setClock: (iso: string) => { clock = new Date(iso) } }
+  return { fastify, store, jobs, paystack, events, emails, call, pub, quoted, lastToken: () => tokens.at(-1)!, setClock: (iso: string) => { clock = new Date(iso) } }
 }
 
 test('pay: a test quote is accepted, paid and becomes a job', async () => {
@@ -240,6 +240,61 @@ test('pay: a test quote is accepted, paid and becomes a job', async () => {
   assert.equal(picked.json().job.shootDateStatus, 'requested')
   // they can change their mind until staff confirm
   assert.equal((await t.pub('POST', `/quote/view/${token}/date`, { date: '2026-11-03', window: 'afternoon' })).statusCode, 200)
+})
+
+test('pay: three properties in one request become one quote, one deposit, one job', async () => {
+  const t = await setup()
+  const start = await t.pub('POST', '/quote/requests', { moduleKey: 'homes', entry: { source: 'site' } })
+  const token = start.json().token
+  const patch = (payload: object) => t.pub('PATCH', `/quote/requests/${token}`, payload)
+  await patch({ step: 'contact', clientType: 'agent', firstName: 'Amina', whatsapp: '0712 345 699', email: 'amina@example.com', consent: true, consentTextId: 'c1' })
+  await patch({ step: 'details', details: { size: '2br', purpose: 'let' } })
+  await patch({ step: 'extras', addons: { reel: 1 } })
+  const items = await patch({ step: 'items', items: [
+    { moduleKey: 'hotels', details: { kind: 'hotel', rooms_hotel: '50' }, addons: {} },
+    { moduleKey: 'homes', details: { size: 'studio', purpose: 'let' }, addons: {} },
+  ] })
+  assert.equal(items.statusCode, 200, items.body)
+  assert.equal(items.json().request.answers.items.length, 2)
+  // The hotel is at the same place as the flat; the studio is in Naivasha
+  const done = await patch({ step: 'where', location: { town: 'Kilimani, Nairobi' }, itemLocations: [null, { town: 'Naivasha' }], timing: 'this_month' })
+  assert.equal(done.statusCode, 200, done.body)
+  const { result } = done.json()
+
+  const each = [
+    price(modules.homes, { clientType: 'agent', details: { size: '2br', purpose: 'let' }, addons: { reel: 1 }, location: { town: 'Kilimani, Nairobi' } }, rateTableV1),
+    price(modules.hotels, { clientType: 'agent', details: { kind: 'hotel', rooms_hotel: '50' }, addons: {}, location: { town: 'Kilimani, Nairobi' } }, rateTableV1),
+    price(modules.homes, { clientType: 'agent', details: { size: 'studio', purpose: 'let' }, addons: {}, location: { town: 'Naivasha' } }, rateTableV1),
+  ].map(r => r.options.find(o => o.tier === 'standard')!.total)
+  assert.equal(result.mode, 'instant')
+  assert.deepEqual(result.items.map((i: any) => [i.item, i.moduleKey, i.total]), [[1, 'homes', each[0]], [2, 'hotels', each[1]], [3, 'homes', each[2]]])
+  const std = result.options.find((o: any) => o.tier === 'standard')
+  assert.equal(std.total, each[0] + each[1] + each[2], 'Nairobi travel is free and charged once; Naivasha is its own trip')
+  assert.deepEqual(std.lines.filter((l: any) => l.kind === 'travel').map((l: any) => [l.key, l.item]), [['travel_nairobi', 1], ['travel_regional', 3]])
+
+  // Staff send it; the client page and PDF carry each property's heading
+  const quote = t.store.dump().quotes.at(-1)!
+  assert.deepEqual(quote.items?.map(i => i.title), ['Homes: 2 bedrooms, Kilimani, Nairobi', 'Hotels and lodges: Hotel, Kilimani, Nairobi', 'Homes: Studio / bedsitter, Naivasha'])
+  const sent = await t.call('POST', `/admin/quote/quotes/${quote.id}/send`, SALES, { channel: 'link' })
+  assert.equal(sent.statusCode, 200, sent.body)
+  const linkToken = t.lastToken()
+  const view = (await t.pub('GET', `/quote/view/${linkToken}`)).json()
+  assert.equal(view.quote.items.length, 3)
+  assert.ok(view.quote.options.every((o: any) => o.lines.every((l: any) => [1, 2, 3].includes(l.item))))
+  const pdf = await t.pub('GET', `/quote/view/${linkToken}/pdf`)
+  assert.equal(pdf.statusCode, 200)
+  assert.equal(pdf.headers['content-type'], 'application/pdf')
+
+  // One deposit for everything, one job at the combined price
+  const pay = await t.pub('POST', `/quote/view/${linkToken}/pay`, { tier: 'standard' })
+  assert.equal(pay.statusCode, 200, pay.body)
+  const { reference } = pay.json()
+  assert.equal(t.paystack.transactions.get(reference)!.amount, std.deposit * 100)
+  t.paystack.complete(reference, { channel: 'card' })
+  assert.deepEqual((await t.pub('POST', '/quote/payments/verify', { reference })).json(), { status: 'paid', kind: 'deposit' })
+  const jobs = t.store.dump().jobs
+  assert.equal(jobs.length, 1)
+  assert.equal(jobs[0].price, std.total)
 })
 
 test('pay: wrong amounts, failures and duplicate deposits', async () => {

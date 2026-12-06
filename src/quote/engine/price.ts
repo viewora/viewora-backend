@@ -235,7 +235,7 @@ function toUsd(lines: Line[], rate: number): Line[] {
   return lines.map(l => ({ ...l, unit: c(l.unit), amount: c(l.unit) * l.qty }))
 }
 
-function assemble(tier: Tier, lines: Line[], vatBp: number, depositBp: number): PriceOption {
+export function assemble(tier: Tier, lines: Line[], vatBp: number, depositBp: number): PriceOption {
   const subtotal = lines.filter(l => ['base', 'per_unit', 'uplift', 'addon'].includes(l.kind)).reduce((s, l) => s + l.amount, 0)
   const discount = -lines.filter(l => l.kind === 'discount').reduce((s, l) => s + l.amount, 0)
   const net = lines.reduce((s, l) => s + l.amount, 0)
@@ -248,7 +248,7 @@ function assemble(tier: Tier, lines: Line[], vatBp: number, depositBp: number): 
   }
 }
 
-function planCheck(table: RateTable, scenes: number | null, plan?: string): PlanCheck {
+export function planCheck(table: RateTable, scenes: number | null, plan?: string): PlanCheck {
   const caps = Object.values(table.items)
     .filter(i => i.category === 'plan_cap' && i.low !== null)
     .sort((a, b) => (a.low as number) - (b.low as number))

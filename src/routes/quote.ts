@@ -7,6 +7,8 @@ import crypto from 'node:crypto'
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import { z } from 'zod'
 import { price } from '../quote/engine/price.js'
+import { priceBasket, MAX_BASKET_ITEMS } from '../quote/engine/basket.js'
+import { basketEntries, basketTitles, type StoredItem } from '../quote/basketAnswers.js'
 import { normalisePhone } from '../quote/engine/phone.js'
 import type { ClientType, PriceResult, RateTable } from '../quote/engine/types.js'
 import { modules } from '../quote/modules/index.js'
@@ -35,7 +37,8 @@ import { formCompleted, formSaved, messagingDeps, optOutValid, type MessagingDep
 
 // Step order: industry first, then contact (the lead exists from step 2).
 export const STEPS = ['industry', 'contact', 'details', 'extras', 'where'] as const
-const stepNumber = (step: typeof STEPS[number]) => STEPS.indexOf(step) + 1
+// 'items' saves the properties after the first; it belongs to the extras step
+const stepNumber = (step: typeof STEPS[number] | 'items') => STEPS.indexOf(step === 'items' ? 'extras' : step) + 1
 
 const RESUME_DAYS = Number(process.env.QUOTE_RESUME_DAYS ?? 30)
 
@@ -68,6 +71,19 @@ const startSchema = z.object({
   website: z.string().optional(),          // honeypot: people never see or fill it
 })
 
+const locationSchema = z.object({
+  town: z.string().trim().max(120).optional(),
+  lat: z.number().min(-90).max(90).optional(),
+  lng: z.number().min(-180).max(180).optional(),
+}).refine(l => !!l.town || (l.lat !== undefined && l.lng !== undefined), 'location required')
+
+// Properties after the first (Phase B): each with its own industry and answers
+const itemSchema = z.object({
+  moduleKey: moduleKeySchema,
+  details: z.record(z.string(), z.unknown()),
+  addons: z.record(z.string(), z.number()),
+})
+
 const stepSchema = z.discriminatedUnion('step', [
   z.object({ step: z.literal('industry'), moduleKey: moduleKeySchema, clientType: clientTypeSchema.optional(), industryHint: industryHintSchema }),
   z.object({
@@ -82,13 +98,12 @@ const stepSchema = z.discriminatedUnion('step', [
   }),
   z.object({ step: z.literal('details'), details: z.record(z.string(), z.unknown()) }),
   z.object({ step: z.literal('extras'), addons: z.record(z.string(), z.number()) }),
+  z.object({ step: z.literal('items'), items: z.array(itemSchema).max(MAX_BASKET_ITEMS - 1) }),
   z.object({
     step: z.literal('where'),
-    location: z.object({
-      town: z.string().trim().max(120).optional(),
-      lat: z.number().min(-90).max(90).optional(),
-      lng: z.number().min(-180).max(180).optional(),
-    }).refine(l => !!l.town || (l.lat !== undefined && l.lng !== undefined), 'location required'),
+    location: locationSchema,
+    // One per extra property, in order; null means "same place as the one before"
+    itemLocations: z.array(locationSchema.nullable()).max(MAX_BASKET_ITEMS - 1).optional(),
     timing: z.enum(['this_week', 'this_month', 'planning']),
     note: z.string().trim().max(1000).optional(),
     currency: z.enum(['KES', 'USD']).optional(),
@@ -112,6 +127,8 @@ export function clientResult(r: PriceResult) {
     rateTableVersion: r.rateTableVersion,
     travelConfirmed: !r.warnings.some(w => w.code === 'travel_far' || w.code === 'location_unresolved'),
     options: r.mode === 'custom' ? [] : r.options,
+    // Several properties: each one's own price (null when staff price it)
+    ...(r.items ? { items: r.items.map(i => ({ item: i.item, moduleKey: i.moduleKey, mode: i.mode, total: i.total, totalHigh: i.totalHigh ?? null })) } : {}),
   }
 }
 
@@ -439,6 +456,25 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
       return { request: publicView(next) }
     }
 
+    if (body.step === 'items') {
+      const items: StoredItem[] = []
+      const fields: Array<{ field: string; [k: string]: unknown }> = []
+      body.items.forEach((it, i) => {
+        const m = modules[it.moduleKey]
+        const { details, errors } = cleanDetails(m, it.details)
+        const { addons, errors: addonErrors } = cleanAddons(m, it.addons)
+        for (const e of [...errors, ...addonErrors]) fields.push({ ...e, field: `items.${i}.${e.field}` })
+        // A property that stays the same type keeps the place it was given
+        const before = req.answers.items?.[i]
+        items.push({ moduleKey: m.key, moduleVersion: m.version, details, addons,
+          ...(before?.moduleKey === m.key && before.location ? { location: before.location } : {}) })
+      })
+      if (fields.length) return reply.code(400).send({ code: 'VALIDATION_ERROR', fields })
+      const next = await store.updateRequest(req.id, { answers: { ...req.answers, items }, stepReached: reached })
+      if (next.leadId && !next.completedAt) followUp('touch', next.leadId, () => formSaved(messaging, next.leadId!, { first: false }))
+      return { request: publicView(next) }
+    }
+
     if (body.step === 'extras') {
       const { addons, errors } = cleanAddons(module, body.addons)
       if (errors.length) return reply.code(400).send({ code: 'VALIDATION_ERROR', fields: errors })
@@ -451,22 +487,26 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
     if (!req.leadId) return reply.code(409).send({ code: 'CONTACT_REQUIRED', statusMessage: 'Add your WhatsApp number so we can send your price.' })
     const table = await rateTableOr503(reply)
     if (!table) return
+    const extra = (req.answers.items ?? []).map((it, i) => {
+      const { location: _old, ...rest } = it
+      const loc = body.itemLocations?.[i]
+      return loc ? { ...rest, location: loc } : rest
+    })
     const answers = {
       ...req.answers,
+      ...(extra.length ? { items: extra } : {}),
       location: body.location,
       timing: body.timing,
       ...(body.note ? { note: sanitizeLeadText(body.note, 1000) } : {}),
       ...(body.currency === 'USD' ? { currency: 'USD' as const } : {}),
     }
-    const result = price(module, {
-      clientType: req.clientType ?? undefined,
-      details: answers.details,
-      addons: answers.addons,
-      location: answers.location,
-    }, table, { currency: answers.currency })
+    // Every property on the request; one property prices exactly as before
+    const entries = basketEntries({ moduleKey: module.key, clientType: req.clientType, answers })
+    const result = priceBasket(entries, table, { currency: answers.currency })
     const quoteId = await store.saveQuote(req.id, result, {
       validUntil: nairobiDate(messaging.now(), table.settings.quoteValidityDays),
       depositBp: table.settings.depositBp,
+      items: basketTitles(entries),
     })
     const next = await store.updateRequest(req.id, {
       answers,
@@ -478,7 +518,7 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
     const leadId = req.leadId
     followUp('quote', leadId, () => formCompleted(messaging, {
       leadId, quoteId, mode: result.mode, total: picked?.total ?? null, source: req.entry.source ?? null,
-      industry: industryLabel(req.moduleKey, next.flags, module.label),
+      industry: industryLabel(req.moduleKey, next.flags, module.label) + (entries.length > 1 ? ` + ${entries.length - 1} more` : ''),
     }))
     return { request: publicView(next), result: clientResult(result) }
   })

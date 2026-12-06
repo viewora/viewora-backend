@@ -190,7 +190,7 @@ export function memoryDeskStore(data: () => MemoryData): DeskStore {
       Object.assign(q, {
         status: doc.status, currency: doc.currency, vatCharged: doc.vatCharged, depositBp: doc.depositBp, validUntil: doc.validUntil,
         discountReason: doc.discountReason, discountApprovedBy: doc.discountApprovedBy, clientNote: doc.clientNote,
-        options: structuredClone(doc.options), warnings: structuredClone(doc.warnings), updatedAt: now(),
+        options: structuredClone(doc.options), warnings: structuredClone(doc.warnings), items: structuredClone(doc.items), updatedAt: now(),
       })
       audit(actorId, 'quote', q.id, a.action, before, toDoc(q), a.reason ?? null)
       return q.id
