@@ -871,9 +871,23 @@ export async function sendGiftExpiredEmail(params: {
   })
 }
 
+// The quote engine's own sender, so client replies reach the sales inbox
+// instead of hello@. Both come from the environment; an address that does
+// not look like one falls back to the default rather than breaking sends.
+const looksLikeSender = (s: string) => /^([^<>]+<)?[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+>?$/.test(s.trim())
+export function quoteSender(env: NodeJS.ProcessEnv = process.env): { from: string; replyTo: string | null } {
+  const from = (env.QUOTE_EMAIL_FROM ?? '').trim()
+  const replyTo = (env.QUOTE_EMAIL_REPLY_TO ?? '').trim()
+  return {
+    from: from && looksLikeSender(from) ? from : 'Viewora Quotes <quotes@viewora.software>',
+    replyTo: replyTo && looksLikeSender(replyTo) ? replyTo : null,
+  }
+}
+
 // Plain-text email with the standard shell, for wording that lives in
-// editable templates (quote engine staff alerts). Throws on failure so the
-// caller can retry and record the outcome.
+// editable templates (quote engine client messages and staff alerts). Sent
+// from the quote sender above. Throws on failure so the caller can retry and
+// record the outcome.
 export async function sendPlainEmail(params: {
   to: string[]; subject: string; text: string
   attachments?: Array<{ filename: string; content: Buffer }>
@@ -882,8 +896,10 @@ export async function sendPlainEmail(params: {
   const html = emailShell(`<div style="font-size: 15px; line-height: 1.6; color: #1a1a1a;">${
     escapeHtml(params.text).replace(/(https:\/\/[^\s<]+)/g, '<a href="$1" style="color: #0066cc;">$1</a>').replace(/\n/g, '<br>')
   }</div>`)
+  const sender = quoteSender()
   const { data, error } = await resend.emails.send({
-    from: FROM, to: params.to, subject: params.subject, text: params.text, html,
+    from: sender.from, to: params.to, subject: params.subject, text: params.text, html,
+    ...(sender.replyTo ? { replyTo: sender.replyTo } : {}),
     ...(params.attachments?.length ? { attachments: params.attachments } : {}),
   })
   if (error) throw new Error(error.message)
