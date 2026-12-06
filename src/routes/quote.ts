@@ -41,6 +41,11 @@ const RESUME_DAYS = Number(process.env.QUOTE_RESUME_DAYS ?? 30)
 
 const hashToken = (token: string) => crypto.createHash('sha256').update(token).digest('hex')
 
+// Contact details sent sooner than this after the form opened look automated (QUOTE_MIN_FILL_MS)
+const minFillMs = () => Math.max(0, Number(process.env.QUOTE_MIN_FILL_MS ?? 3000) || 0)
+export const fastFill = (startedAt: string, now: Date, minMs = minFillMs()) =>
+  minMs > 0 && now.getTime() - Date.parse(startedAt) < minMs
+
 const clientTypeSchema = z.enum(['owner', 'agent', 'developer', 'manager', 'marketer', 'other'])
 const industryHintSchema = z.enum(PLANNED_INDUSTRIES).optional()
 const withHint = (flags: string[], hint?: string) => [...flags.filter(f => !f.startsWith('industry:')), ...(hint ? [`industry:${hint}`] : [])]
@@ -410,9 +415,16 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
       if (!phone.ok) {
         return reply.code(400).send({ code: 'VALIDATION_ERROR', fields: [{ field: 'whatsapp', message: phone.reason }] })
       }
-      const next = await saveContact(req, reached, {
+      let next = await saveContact(req, reached, {
         firstName: body.firstName, whatsappE164: phone.e164, email: body.email || null, consent: body.consent, clientType: body.clientType,
       })
+      // Second bot check after the honeypot. A person needs more than a few seconds to pick
+      // an industry and type a name and number. The lead is still saved (no answer is ever
+      // dropped on a guess); staff see the flag on the lead and can delete it.
+      if (fastFill(req.startedAt, messaging.now()) && !next.flags.includes('fast_fill')) {
+        next = await store.updateRequest(req.id, { flags: [...next.flags, 'fast_fill'] })
+        fastify.log.warn({ requestId: req.id }, 'quote: contact sent within seconds of opening the form (flagged fast_fill)')
+      }
       return { request: publicView(next) }
     }
 

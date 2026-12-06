@@ -6,6 +6,9 @@ import quoteRoutes from '../routes/quote.js'
 import { memoryStore } from '../quote/store.js'
 import { rateTableV1 } from '../quote/seed/rateTable.v1.js'
 
+// Scripted tests fill the form in milliseconds; the fast_fill bot flag has its own test
+process.env.QUOTE_MIN_FILL_MS = "0"
+
 const consent = { id: 'consent-1', body: 'Viewora can send me my quote and follow-ups on WhatsApp and email.' }
 
 async function app() {
