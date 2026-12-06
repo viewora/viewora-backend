@@ -35,7 +35,9 @@ the job page first.
 | `QUOTE_PAYMENTS_LIVE=1` | Real money | Only with the live key, after the staff test passes |
 | `QUOTE_PAYSTACK_USD=1` | Paying in USD in the form | Only once Paystack enables USD on the account |
 | `QUOTE_STUDIO_USER_ID` | Tour delivery | The account staff build tours in |
-| `QUOTE_ALERTS_SEND=1`, `QUOTE_ALERT_EMAILS` | Staff alert emails | Off means alerts are logged, not sent |
+| `QUOTE_ALERTS_SEND=1`, `QUOTE_ALERT_EMAILS` | Staff alert emails | Off means alerts are logged, not sent. Set `QUOTE_ALERT_EMAILS=sales@viewora.software` |
+| `QUOTE_EMAIL_FROM`, `QUOTE_EMAIL_REPLY_TO` | Sender of every quote email | Default From is `Viewora Quotes <quotes@viewora.software>`; set the reply-to to `sales@viewora.software` so client replies reach sales |
+| `QUOTE_MIN_FILL_MS` | Bot check | Contact sent sooner than this after opening the form gets the `fast_fill` flag (default 3000; 0 turns it off) |
 | `QUOTE_MESSAGES_SEND=1` | Client emails and follow-ups | Off means sandbox |
 | `QUOTE_WHATSAPP_PROVIDER=cloud` | Sending WhatsApp from the server | Leave unset for tap-to-send. Check Meta's current Business Platform rules first |
 | `QUOTE_POSTHOG_PERSONAL_KEY`, `QUOTE_POSTHOG_PROJECT_ID` | Visitor numbers in Reports | A read-only personal key; Reports says "not connected" without it |
