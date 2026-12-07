@@ -28,6 +28,7 @@ export interface EntryInfo {
   utm?: Record<string, string>
   partnerCode?: string
   linkKey?: string        // the /q/:code link it came from (stored key: a hash for DM links)
+  lang?: 'en' | 'sw'      // the form's language; staff reply in it
 }
 
 export interface RequestRecord {

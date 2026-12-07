@@ -3,6 +3,7 @@
 // price after the last step. Client quote links (/quote/view/:token) are
 // registered from here too; staff routes live under /admin/quote.
 
+import { QUOTE_LANGS, label, type QuoteLang } from '../quote/locales/sw.js'
 import crypto from 'node:crypto'
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import { z } from 'zod'
@@ -78,6 +79,7 @@ const startSchema = z.object({
     // A mistyped ?p= or link code is dropped, never a reason to refuse the form
     partnerCode: z.string().trim().regex(/^[A-Za-z0-9-]{2,20}$/).optional().catch(undefined),
     code: codeSchema.optional().catch(undefined),   // the /q/:code link it came from
+    lang: z.enum(QUOTE_LANGS as [QuoteLang, ...QuoteLang[]]).optional().catch(undefined),   // the form's language, so staff reply in it
   }).optional(),
   // The contact-step A/B test; anything else is dropped, never a reason to refuse
   abVariant: z.enum(['contact_first', 'contact_late']).optional().catch(undefined),
@@ -264,9 +266,12 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
   }
 
   // GET /quote/config: modules, add-on prices and consent wording for the form
-  fastify.get('/config', async (_request, reply) => {
+  const configQuery = z.object({ lang: z.enum(QUOTE_LANGS as [QuoteLang, ...QuoteLang[]]).optional().catch(undefined) })
+  fastify.get('/config', async (request, reply) => {
     const table = await rateTableOr503(reply)
     if (!table) return
+    // ?lang=sw: labels in Kiswahili where translated; prices and keys never change
+    const lang: QuoteLang = configQuery.safeParse(request.query).data?.lang ?? 'en'
     const consent = await store.consentText('en')
     const itemPrice = (key?: string) => (key && table.items[key]?.low !== undefined ? table.items[key].low : null)
     const enabled = Object.values(modules).filter(m => m.enabled)
@@ -302,13 +307,15 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
         return {
           key: m.key,
           version: m.version,
-          label: m.label,
+          label: label(lang, m.key, m.label),
           resultMode: m.resultMode,
           from: m.resultMode === 'custom' || !optionPrices.length ? null : Math.min(...optionPrices),
           questions: m.questions.map(q => ({
             ...q,
+            label: label(lang, `${m.key}.${q.id}`, q.label),
+            ...(q.help ? { help: label(lang, `${m.key}.${q.id}.help`, q.help) } : {}),
             options: q.options?.map(o => ({
-              value: o.value, label: o.label,
+              value: o.value, label: label(lang, `${m.key}.${q.id}.${o.value}`, o.label),
               price: o.rateKey && !table.items[o.rateKey]?.custom ? shown(o) : null,
             })),
           })),
@@ -317,8 +324,8 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
             .filter(i => i && !i.custom)
             // A percentage add-on (rush) has no fixed price until the order is known
             .map(i => i.unit === 'bp'
-              ? { key: i.key, label: i.label, unit: i.unit, amount: null, percentBp: i.low }
-              : { key: i.key, label: i.label, unit: i.unit, amount: i.use === 'high' ? (i.high ?? i.low) : i.low }),
+              ? { key: i.key, label: label(lang, `addon.${i.key}`, i.label), unit: i.unit, amount: null, percentBp: i.low }
+              : { key: i.key, label: label(lang, `addon.${i.key}`, i.label), unit: i.unit, amount: i.use === 'high' ? (i.high ?? i.low) : i.low }),
         }
       }),
     }
@@ -399,6 +406,7 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
         utm: body.entry?.utm,
         partnerCode: (link?.partnerCode ?? body.entry?.partnerCode)?.toUpperCase(),
         ...(link ? { linkKey: link.key } : {}),
+        ...(body.entry?.lang && body.entry.lang !== 'en' ? { lang: body.entry.lang } : {}),
       },
       abVariant: body.abVariant ?? null,
       device: { ua: String(request.headers['user-agent'] ?? '').slice(0, 200) },
