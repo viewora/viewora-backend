@@ -110,3 +110,50 @@ test('account: a request is only ever one account\'s, and public forms cannot be
   assert.equal(t.store.dump().leads.find(l => l.whatsappE164 === '+254712345678')!.userId, AMINA)
   assert.equal((await t.call('GET', '/quote/account/requests/nope/claim', PETER)).statusCode, 404)
 })
+
+test('account: My quotes lists each price once, grouped by property, and opens it with a fresh link', async () => {
+  const t = await setup()
+  const token = await t.start(PETER)
+  const patch = (body: unknown) => t.call('PATCH', `/quote/requests/${token}`, null, body)
+  await patch({ step: 'contact', clientType: 'owner', firstName: 'Peter', whatsapp: '0712 345 678', email: '', consent: true, consentTextId: 'c1' })
+  await patch({ step: 'details', details: { size: '2br', purpose: 'let' } })
+  await patch({ step: 'extras', addons: {} })
+  await patch({ step: 'items', items: [{ moduleKey: 'hotels', details: { kind: 'hotel', rooms_hotel: '50' }, addons: {} }] })
+  assert.equal((await patch({ step: 'where', location: { town: 'Kilimani, Nairobi' }, itemLocations: [null], timing: 'this_month' })).statusCode, 200)
+  // Someone else's public form: never on Peter's list
+  const other = await t.start(null)
+  await t.call('PATCH', `/quote/requests/${other}`, null, { step: 'contact', clientType: 'owner', firstName: 'Otieno', whatsapp: '0722 000 111', email: '', consent: true, consentTextId: 'c1' })
+
+  assert.equal((await t.call('GET', '/quote/account/quotes', null)).statusCode, 401)
+  assert.equal((await t.call('GET', '/quote/account/quotes', GUEST)).statusCode, 403)
+  const list = (await t.call('GET', '/quote/account/quotes', PETER)).json().quotes
+  assert.equal(list.length, 1)
+  const q = list[0]
+  assert.equal(q.status, 'sent')
+  assert.ok(Number.isInteger(q.total) && q.total > 0, 'whole shillings')
+  assert.deepEqual(q.items.map((i: any) => i.item), [1, 2])
+  assert.match(q.items[1].title, /^Hotels and lodges: Hotel/)
+  assert.deepEqual((await t.call('GET', '/quote/account/quotes', AMINA)).json().quotes, [])
+
+  // Opening makes a new link; only its hash is kept, and it shows the same quote
+  const linksBefore = t.store.dump().links.length
+  const open = await t.call('POST', `/quote/account/quotes/${q.id}/open`, PETER)
+  assert.equal(open.statusCode, 200, open.body)
+  const raw = open.json().token as string
+  assert.equal(raw.length, 43)
+  const link = t.store.dump().links.at(-1)!
+  assert.equal(t.store.dump().links.length, linksBefore + 1)
+  assert.notEqual(link.tokenHash, raw)
+  assert.equal(link.channel, 'link')
+  assert.ok(link.expiresAt > '2026-11-02T09:00:00Z')
+  const view = await t.call('GET', `/quote/view/${raw}`, null)
+  assert.equal(view.statusCode, 200, view.body)
+  assert.equal(view.json().quote.items.length, 2)
+
+  // Not theirs, not a quote, or expired: no link
+  assert.equal((await t.call('POST', `/quote/account/quotes/${q.id}/open`, AMINA)).statusCode, 404)
+  assert.equal((await t.call('POST', '/quote/account/quotes/not-a-uuid/open', PETER)).statusCode, 400)
+  t.store.dump().quotes.find(x => x.id === q.id)!.status = 'expired'
+  assert.equal((await t.call('POST', `/quote/account/quotes/${q.id}/open`, PETER)).json().code, 'EXPIRED')
+  assert.equal(t.store.dump().links.length, linksBefore + 1)
+})

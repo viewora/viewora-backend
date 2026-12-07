@@ -349,6 +349,8 @@ export const institutions: IndustryModule = {
         { value: 'hospital', label: 'Hospital' },
         { value: 'museum', label: 'Museum, gallery or heritage site', rateKey: 'museum' },
         { value: 'government', label: 'Government or county project', rateKey: 'government' },
+        // No rate yet: the quote says "we will confirm" and staff price it
+        { value: 'worship', label: 'Church, mosque, temple or other place of worship' },
       ] },
     { id: 'desks', type: 'choice', label: 'How many desks?', required: true, drivesPrice: true,
       showIf: { question: 'kind', in: ['office'] },

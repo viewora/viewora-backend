@@ -7,7 +7,7 @@ set, so the branches can be merged before launch.
 ## 1. Database (Supabase)
 
 Migrations live in `src/utils/`. Each has a `.down.sql` rollback.
-Apply 001 to 010 in order, after a backup (001 creates the quote tables,
+Apply 001 to 013 in order, after a backup (001 creates the quote tables,
 002 publishes the rate table and consent text, 003 to 005 the desk, links
 and payments; the check query in `quote-engine-manual-steps.md` A2 shows
 which are in). From 006:
@@ -19,6 +19,9 @@ which are in). From 006:
 | `migration-quote-engine-008.sql` | Report rows (`qe_report_rows`) | No (reads only) |
 | `migration-quote-engine-009.sql` | Which account started a request | No |
 | `migration-quote-engine-010.sql` | Tour delivery | **Yes**: changes `properties.user_id` when a client accepts a link, and recounts `usage_counters` |
+| `migration-quote-engine-011.sql` | Staff email from `profiles` instead of `auth.users` | No (reads only) |
+| `migration-quote-engine-012.sql` | Several properties in one quote: `qe_quote_lines.item`, headings | No |
+| `migration-quote-engine-013.sql` | Organisations: `organisation`, `contact_role`, `contact_title` on requests; admin lead list and page show them | No |
 
 Rolling back 010 does not move delivered tours back. Use **Move back…** on
 the job page first.

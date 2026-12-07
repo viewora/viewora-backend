@@ -3,7 +3,7 @@
 // contact details, so a forwarded link leaks nothing else.
 
 import type { LineKind, Tier } from './engine/types.js'
-import type { LinkHit } from './deskStore.js'
+import { PAY_LPO_FLAG, type LinkHit } from './deskStore.js'
 import { modules } from './modules/index.js'
 import { industryLabel } from './industries.js'
 import { nairobiDate } from './desk.js'
@@ -12,7 +12,7 @@ import { nairobiDate } from './desk.js'
 // replaced / closed / gone: nothing priced is shown
 export type PublicState = 'open' | 'expired' | 'accepted' | 'replaced' | 'closed' | 'gone'
 
-export interface PublicLine { kind: LineKind; label: string; qty: number; unit: number; amount: number }
+export interface PublicLine { kind: LineKind; label: string; qty: number; unit: number; amount: number; item?: number | null }
 
 export interface PublicOption {
   tier: Tier
@@ -41,6 +41,11 @@ export interface PublicQuote {
   depositBp?: number
   clientNote?: string | null
   options?: PublicOption[]
+  items?: Array<{ item: number; title: string }>   // headings when the quote covers several properties
+  // For an organisation: its name and who it is for (role key, or their own title)
+  organisation?: string | null
+  attention?: { name: string | null; role: string | null; title: string | null } | null
+  payBy?: 'online' | 'lpo'
 }
 
 export const quoteRef = (id: string, version: number) => `Q-${id.slice(0, 8).toUpperCase()}-${version}`
@@ -65,9 +70,15 @@ export function publicQuote(hit: LinkHit, now: Date): PublicQuote {
     vatRateBp: q.vatRateBp,
     depositBp: q.depositBp,
     clientNote: q.clientNote,
+    ...(q.items?.length ? { items: q.items } : {}),
+    ...(hit.org ? {
+      organisation: hit.org.name,
+      attention: hit.org.role ? { name: hit.lead?.firstName ?? null, role: hit.org.role, title: hit.org.title } : null,
+    } : {}),
+    payBy: hit.flags.includes(PAY_LPO_FLAG) ? 'lpo' : 'online',
     options: q.options.map(o => ({
       tier: o.tier, recommended: o.selected,
-      lines: o.lines.map(l => ({ kind: l.kind, label: l.label, qty: l.qty, unit: l.unit, amount: l.amount })),
+      lines: o.lines.map(l => ({ kind: l.kind, label: l.label, qty: l.qty, unit: l.unit, amount: l.amount, ...(l.item ? { item: l.item } : {}) })),
       subtotal: o.subtotal, discount: o.discount, net: o.net, vat: o.vat, total: o.total, deposit: o.deposit,
     })),
   }

@@ -21,10 +21,11 @@ import {
   EDITABLE, VERSION_ON_EDIT, blankDraft, checkDoc, docFromEngine, firmTiers, formatKes, inQuietHours,
   linkExpiry, nairobiDate, nextDraft, recalc, sendBlocker, type QuoteDoc, type StaffRole,
 } from '../quote/desk.js'
-import { price } from '../quote/engine/price.js'
+import { priceBasket, MAX_BASKET_ITEMS } from '../quote/engine/basket.js'
+import { basketEntries, basketTitles } from '../quote/basketAnswers.js'
 import type { RateTable } from '../quote/engine/types.js'
 import { modules } from '../quote/modules/index.js'
-import { industryLabel } from '../quote/industries.js'
+import { ORG_ROLES, industryLabel } from '../quote/industries.js'
 import { answersView } from '../quote/answersView.js'
 import { render } from '../quote/alerts.js'
 import { publicQuote } from '../quote/publicQuote.js'
@@ -90,6 +91,7 @@ const lineSchema = z.object({
   unit: z.number().int().min(-100_000_000).max(100_000_000),
   tbc: z.boolean().default(false),
   note: z.string().trim().max(200).nullable().default(null),
+  item: z.number().int().min(1).max(MAX_BASKET_ITEMS).nullable().optional(),   // property in a multi-property quote
 })
 
 const quoteBody = z.object({
@@ -101,7 +103,7 @@ const quoteBody = z.object({
   options: z.array(z.object({
     tier: z.enum(['essential', 'standard', 'premium', 'estimate', 'draft']),
     selected: z.boolean(),
-    lines: z.array(lineSchema).max(40),
+    lines: z.array(lineSchema).max(150),   // up to 10 properties
   })).min(1).max(3),
 }).refine(b => new Set(b.options.map(o => (o.tier === 'estimate' || o.tier === 'draft' ? 'standard' : o.tier))).size === b.options.length,
   { message: 'Each option must be a different tier', path: ['options'] })
@@ -187,6 +189,37 @@ export default async function quoteDeskRoutes(fastify: FastifyInstance, opts: De
     return { lead }
   })
 
+  // PATCH /admin/quote/requests/:id/organisation: the organisation a request
+  // is for and who asked (staff fill or correct it); null fields clear it
+  fastify.patch('/requests/:id/organisation', async (request, reply) => {
+    if (!allowed(request, reply, 'leads:write')) return
+    const params = parseWithSchema(reply, id, request.params)
+    const body = params && parseWithSchema(reply, z.object({
+      name: z.string().trim().max(120).nullable(),
+      role: z.enum(ORG_ROLES).nullable(),
+      title: z.string().trim().max(60).nullable(),
+    }), request.body)
+    if (!params || !body) return
+    const name = body.name ? sanitizeLeadText(body.name, 120) || null : null
+    const title = body.role === 'other' && body.title ? sanitizeLeadText(body.title, 60) || null : null
+    const org = name || body.role ? { name, role: body.role, title } : null
+    const ok = await guard(reply, async () => { await desk.setRequestOrg(params.id, org, request.quoteStaff!.id); return true })
+    if (!ok) return
+    return { org }
+  })
+
+  // PUT /admin/quote/requests/:id/pay-by-lpo: this client pays against an LPO
+  // or by bank transfer, so the quote page shows no online deposit
+  fastify.put('/requests/:id/pay-by-lpo', async (request, reply) => {
+    if (!allowed(request, reply, 'quotes:write')) return
+    const params = parseWithSchema(reply, id, request.params)
+    const body = params && parseWithSchema(reply, z.object({ on: z.boolean() }), request.body)
+    if (!params || !body) return
+    const ok = await guard(reply, async () => { await desk.setPayByLpo(params.id, body.on, request.quoteStaff!.id); return true })
+    if (!ok) return
+    return { payByLpo: body.on }
+  })
+
   // POST /admin/quote/leads/:id/notes
   fastify.post('/leads/:id/notes', async (request, reply) => {
     if (!allowed(request, reply, 'leads:write')) return
@@ -223,13 +256,11 @@ export default async function quoteDeskRoutes(fastify: FastifyInstance, opts: De
     if (latest) {
       doc = nextDraft(latest, { version: latest.version + 1, createdBy: me.id, validUntil })
     } else {
-      const module = ctx.moduleKey ? modules[ctx.moduleKey] : undefined
-      const result = module ? price(module, {
-        clientType: (ctx.clientType ?? undefined) as any, details: ctx.answers.details ?? {},
-        addons: ctx.answers.addons ?? {}, location: ctx.answers.location,
-      }, table) : null
+      // Every property on the request, priced the same way the form prices them
+      const entries = basketEntries({ moduleKey: ctx.moduleKey, clientType: (ctx.clientType ?? null) as any, answers: ctx.answers as any })
+      const result = entries.length ? priceBasket(entries, table) : null
       doc = result?.options.length
-        ? firmTiers(docFromEngine(result, { requestId: ctx.id, leadId: lead.id, version: 1, depositBp: table.settings.depositBp, validUntil, status: 'draft', createdBy: me.id }))
+        ? firmTiers(docFromEngine(result, { requestId: ctx.id, leadId: lead.id, version: 1, depositBp: table.settings.depositBp, validUntil, status: 'draft', createdBy: me.id, items: basketTitles(entries) }))
         : blankDraft({
           requestId: ctx.id, leadId: lead.id, version: 1, createdBy: me.id, validUntil, depositBp: table.settings.depositBp,
           vatCharged: table.settings.vat.enabled, vatRateBp: table.settings.vat.rateBp, rateTableId: table.id, rateTableVersion: table.version,

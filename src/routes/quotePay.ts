@@ -9,7 +9,7 @@
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import { z } from 'zod'
 import { parseWithSchema } from '../utils/validation.js'
-import { DeskError, type DeskStore } from '../quote/deskStore.js'
+import { DeskError, PAY_LPO_FLAG, type DeskStore } from '../quote/deskStore.js'
 import type { JobStore } from '../quote/jobStore.js'
 import { publicQuote } from '../quote/publicQuote.js'
 import { DEFAULT_BOOKING, WINDOWS, bookingDays, payBlocker, slotOpen, usdPaymentsOn } from '../quote/jobs.js'
@@ -31,6 +31,7 @@ const MESSAGES: Record<string, string> = {
   amount_mismatch: 'That option has changed. Refresh the page and try again.',
   payments_off: 'Paying online is not open yet. WhatsApp us and we will book you in.',
   usd_by_link: 'Your quote is in US dollars. We will send you a payment link on WhatsApp.',
+  pay_by_lpo: 'We will confirm this order by LPO or bank transfer, so there is nothing to pay online.',
   slot_full: 'Someone has just taken that slot. Pick another day or time.',
   date_locked: 'Your shoot day is already confirmed. WhatsApp us if you need to change it.',
   no_job: 'Pay the deposit first, then pick your shoot day.',
@@ -65,7 +66,7 @@ export default async function quotePayRoutes(fastify: FastifyInstance, opts: Pay
     const { hit, token } = found
     const view = publicQuote(hit, now())
     const job = await jobs.jobForRequest(hit.quote.requestId)
-    const blocker = payBlocker(hit.quote, view.state, { hasJob: !!job, paymentsOn: !!payments.paystack, usdPayments: usdPaymentsOn() })
+    const blocker = payBlocker(hit.quote, view.state, { hasJob: !!job, paymentsOn: !!payments.paystack, usdPayments: usdPaymentsOn(), payByLpo: hit.flags.includes(PAY_LPO_FLAG) })
     if (blocker) return fail(reply, blocker)
     const email = hit.lead?.email ?? body.email
     if (!email) return reply.code(422).send({ code: 'EMAIL_NEEDED', statusMessage: 'Add your email address. Paystack sends your receipt there.' })

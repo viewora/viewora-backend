@@ -27,6 +27,7 @@ import quoteReportRoutes from './quoteReports.js'
 
 export { answersView } from '../quote/answersView.js'
 import { answersView } from '../quote/answersView.js'
+import { deleteLeadDetails, supabasePrivacyStore, type PrivacyStore } from '../quote/privacyStore.js'
 
 const STAGES = ['new', 'contacted', 'quoted', 'booked', 'delivered', 'paid', 'lost'] as const
 
@@ -47,7 +48,7 @@ export default async function quoteAdminRoutes(fastify: FastifyInstance, opts: O
   adminStore?: QuoteAdminStore; store?: QuoteStore; desk?: DeskStore
   jobs?: JobStore; payments?: Partial<PaymentDeps>; followups?: FollowupStore; links?: LinkStore
   reports?: ReportStore; visitors?: VisitorsFn
-  deliveries?: DeliveryStore; studioUserId?: string | null
+  deliveries?: DeliveryStore; studioUserId?: string | null; privacy?: PrivacyStore
 }) {
   const store = opts.adminStore ?? supabaseAdminStore(fastify.supabase)
   const quoteStore = opts.store ?? supabaseStore(fastify.supabase)
@@ -87,8 +88,36 @@ export default async function quoteAdminRoutes(fastify: FastifyInstance, opts: O
     return { ...lead, requests: requests.map(r => ({ ...r, answersView: answersView(r, itemLabel) })) }
   })
 
+  // DELETE /admin/quote/leads/:id: blank this person's details (admins only).
+  // Cannot be undone; the reason is kept in the activity log.
+  const privacy = opts.privacy ?? supabasePrivacyStore(fastify.supabase)
+  const deleteBody = z.object({ reason: z.string().trim().min(3).max(300) })
+  fastify.delete('/leads/:id', async (request, reply) => {
+    if (!allowed(request, reply, 'leads:delete')) return
+    const params = parseWithSchema(reply, leadParams, request.params)
+    if (!params) return
+    const body = parseWithSchema(reply, deleteBody, request.body ?? {})
+    if (!body) return
+    const done = await deleteLeadDetails(privacy, { leadId: params.id, actorId: request.quoteStaff!.id, reason: body.reason, via: 'staff' })
+    if (!done) return reply.code(404).send({ code: 'NOT_FOUND', statusMessage: 'No lead with that id. It may already have been deleted.' })
+    fastify.log.info({ staffId: request.quoteStaff!.id, leadId: params.id }, 'quote admin: lead details deleted')
+    return { deleted: true }
+  })
+
+  // GET /admin/quote/retention: the periods and how many leads the next nightly run would delete (counts only)
+  fastify.get('/retention', async (request, reply) => {
+    if (!allowed(request, reply, 'leads:delete')) return
+    const settings = await privacy.retention()
+    const due = settings.enabled ? await privacy.candidates(settings, opts.now?.() ?? new Date(), 100_000) : []
+    return {
+      settings,
+      due: { total: due.length, unfinished: due.filter(d => d.kind === 'unfinished').length, quoted: due.filter(d => d.kind === 'quoted').length },
+      perRun: 200,
+    }
+  })
+
   // Child routes share the staff check above (not the prefix: Fastify already applied it)
-  const { prefix: _prefix, jobs: _jobs, payments: _payments, followups: _followups, links: _links, reports: _reports, visitors: _visitors, ...deskOpts } = opts as typeof opts & { prefix?: string }
+  const { prefix: _prefix, privacy: _privacy, jobs: _jobs, payments: _payments, followups: _followups, links: _links, reports: _reports, visitors: _visitors, ...deskOpts } = opts as typeof opts & { prefix?: string }
   const followups = opts.followups ?? followupStoreFor(quoteStore, fastify.supabase)
   await fastify.register(quoteDeskRoutes, { ...deskOpts, adminStore: store, store: quoteStore, desk, followups })
   await fastify.register(quoteRatesRoutes, { desk })

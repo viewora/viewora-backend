@@ -435,6 +435,23 @@ export const quoteFollowupsTask: CleanupTask = {
   },
 }
 
+/**
+ * Retention clean-up: deletes the details of leads who never booked, once
+ * they pass the confirmed period (qe_settings 'retention': 90 days for an
+ * unfinished form, 12 months for a quote never booked). Booked leads are
+ * never touched. 00:30 UTC is 03:30 in Nairobi. Only when the quote engine is on.
+ */
+export const quoteRetentionTask: CleanupTask = {
+  name: 'quote-retention',
+  schedule: '30 0 * * *',
+  execute: async (fastify: FastifyInstance) => {
+    if (process.env.QUOTE_ENGINE_ENABLED !== '1') return
+    const { runRetention, supabasePrivacyStore } = await import('../quote/privacyStore.js')
+    const result = await runRetention(supabasePrivacyStore(fastify.supabase), new Date(), fastify.log)
+    fastify.log.info(result, 'quote retention clean-up ran')
+  },
+}
+
 export const cleanupTasks: CleanupTask[] = [
   failedMediaCleanupTask,
   orphanMediaCleanupTask,
@@ -443,4 +460,5 @@ export const cleanupTasks: CleanupTask[] = [
   stuckSceneRecoveryTask,
   quotePaymentRecheckTask,
   quoteFollowupsTask,
+  quoteRetentionTask,
 ]

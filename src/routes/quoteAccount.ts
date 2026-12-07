@@ -7,6 +7,8 @@
 //   GET  /account/me                        what the order form can prefill, and past orders
 //   POST /account/requests/:token/claim     this request is mine (straight after starting it)
 //   POST /account/requests/:token/contact   skip the contact step with the number on file
+//   GET  /account/quotes                    every price we gave this account, newest first
+//   POST /account/quotes/:id/open           a fresh link to one of them (the old one may be gone)
 //   GET  /account/deliveries/:token         a tour the studio is handing over (quoteDeliveries.ts)
 //   POST /account/deliveries/:token/accept  move it into this account
 
@@ -19,8 +21,11 @@ import { normalisePhone } from '../quote/engine/phone.js'
 import type { DeliveryStore } from '../quote/deliveryStore.js'
 import type { JobStore } from '../quote/jobStore.js'
 import { hashToken } from '../quote/messaging.js'
+import { linkExpiry } from '../quote/desk.js'
+import { randomBytes } from 'node:crypto'
 
 const tokenParams = z.object({ token: z.string().min(20).max(100).regex(/^[A-Za-z0-9_-]+$/) })
+const quoteParams = z.object({ id: z.string().uuid() })
 const deliveryParams = z.object({ token: z.string().length(43).regex(/^[A-Za-z0-9_-]+$/) })
 
 export interface AccountRouteOptions {
@@ -100,6 +105,31 @@ export default async function quoteAccountRoutes(fastify: FastifyInstance, opts:
       firstName: onFile.firstName ?? 'there', whatsappE164: onFile.whatsappE164, email: onFile.email, consent: false,
     })
     return { request: publicView(next) }
+  })
+
+  // ── Their quotes ──────────────────────────────────────────────────────
+  fastify.get('/quotes', { config: limit(30) }, async (request, reply) => {
+    const userId = userOf(request, reply)
+    if (!userId) return
+    reply.header('Cache-Control', 'private, no-store')
+    return { quotes: await accounts.quotes(userId, 50) }
+  })
+
+  // The raw token goes back once, to the owner; only its hash is stored
+  fastify.post('/quotes/:id/open', { config: limit(20) }, async (request, reply) => {
+    const userId = userOf(request, reply)
+    if (!userId) return
+    const params = parseWithSchema(reply, quoteParams, request.params)
+    if (!params) return
+    const quote = (await accounts.quotes(userId, 200)).find(q => q.id === params.id)
+    // Someone else's quote looks the same as one that does not exist
+    if (!quote) return reply.code(404).send({ code: 'NOT_FOUND', statusMessage: 'We could not find that quote on your account.' })
+    if (quote.status === 'expired') return reply.code(409).send({ code: 'EXPIRED', statusMessage: 'This price has expired. Ask us on WhatsApp and we will send a fresh one.' })
+    const token = randomBytes(32).toString('base64url')   // same shape as staff links
+    const ok = await accounts.addLink(quote.id, userId, { tokenHash: hashToken(token), expiresAt: linkExpiry(quote.validUntil, now()) })
+    if (!ok) return reply.code(409).send({ code: 'NOT_OPENABLE', statusMessage: 'This quote cannot be opened right now. Ask us on WhatsApp.' })
+    reply.header('Cache-Control', 'private, no-store')
+    return { token }
   })
 
   // ── Tour delivery ─────────────────────────────────────────────────────

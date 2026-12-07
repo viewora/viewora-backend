@@ -8,7 +8,7 @@ import crypto from 'node:crypto'
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import { z } from 'zod'
 import { parseWithSchema } from '../utils/validation.js'
-import type { DeskStore, LinkHit } from '../quote/deskStore.js'
+import { PAY_LPO_FLAG, type DeskStore, type LinkHit } from '../quote/deskStore.js'
 import type { JobStore } from '../quote/jobStore.js'
 import { publicQuote } from '../quote/publicQuote.js'
 import { renderQuotePdf } from '../quote/pdf.js'
@@ -52,7 +52,7 @@ export default async function quotePublicRoutes(fastify: FastifyInstance, opts: 
     const quote = publicQuote(hit, now())
     if (!opts.jobs || quote.state === 'gone' || quote.state === 'replaced' || quote.state === 'closed') return { quote, whatsapp: whatsappNumber }
     const job = await opts.jobs.jobForRequest(hit.quote.requestId)
-    const blocker = payBlocker(hit.quote, quote.state, { hasJob: !!job, paymentsOn: !!opts.paymentsOn, usdPayments: usdPaymentsOn() })
+    const blocker = payBlocker(hit.quote, quote.state, { hasJob: !!job, paymentsOn: !!opts.paymentsOn, usdPayments: usdPaymentsOn(), payByLpo: hit.flags.includes(PAY_LPO_FLAG) })
     return {
       quote, whatsapp: whatsappNumber,
       // A job only shows on the quote it was paid from

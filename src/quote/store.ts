@@ -2,11 +2,13 @@
 // and local runs use the in-memory store while production uses Supabase
 // (qe_* tables from migration-quote-engine-001.sql).
 
+import type { OrgRole } from './industries.js'
 import type { MemoryAccounts } from './accountStore.js'
 import type { MemoryDeliveries } from './deliveryStore.js'
 import { randomUUID } from 'node:crypto'
 import type { ClientType, PriceResult, RateTable } from './engine/types.js'
 import { docFromEngine, type QuoteDoc } from './desk.js'
+import type { ItemTitle, StoredItem } from './basketAnswers.js'
 import { DEFAULT_BOOKING, type BookingSettings, type JobCost, type JobRecord, type PaymentRecord } from './jobs.js'
 import { DEFAULT_MESSAGING, type MessagingSettings, type SequenceKey } from './followups.js'
 import type { EntryLink, Partner } from './links.js'
@@ -15,6 +17,7 @@ export interface StoredAnswers {
   details: Record<string, string | number | boolean>
   addons: Record<string, number>
   location?: { town?: string; lat?: number; lng?: number }
+  items?: StoredItem[]       // properties after the first (Phase B)
   timing?: 'this_week' | 'this_month' | 'planning'
   note?: string
   currency?: 'KES' | 'USD'   // the visitor asked for dollars (Phase 5c)
@@ -42,6 +45,8 @@ export interface RequestRecord {
   startedAt: string
   lastSavedAt: string
   completedAt: string | null
+  // Asking for an organisation (Phase C): its name, their role, and a title when no role fits
+  org?: { name: string | null; role: OrgRole | null; title: string | null } | null
 }
 
 export type NewRequest = Pick<RequestRecord, 'moduleKey' | 'moduleVersion' | 'clientType' | 'entry' | 'abVariant' | 'device' | 'stepReached'>
@@ -95,7 +100,7 @@ export interface QuoteStore {
   // public form: only empty fields are filled and consent can only be added.
   upsertLead(input: LeadInput): Promise<{ id: string; created: boolean }>
   getLead(id: string): Promise<LeadView | null>
-  saveQuote(requestId: string, result: PriceResult, opts: { validUntil: string; depositBp: number }): Promise<string>
+  saveQuote(requestId: string, result: PriceResult, opts: { validUntil: string; depositBp: number; items?: ItemTitle[] }): Promise<string>
   latestQuote(requestId: string): Promise<PriceResult | null>
   // Editable message wording (qe_message_templates), newest active version
   messageTemplate(key: string, channel: 'email' | 'whatsapp', locale?: string): Promise<MessageTemplate | null>
@@ -252,7 +257,7 @@ export function memoryStore(seed: {
       // A price the visitor saw counts as sent; a custom draft waits for staff
       const doc = docFromEngine(result, {
         requestId, leadId: request(requestId).leadId, version, depositBp: opts.depositBp, validUntil: opts.validUntil,
-        status: result.mode === 'custom' ? 'draft' : 'sent',
+        status: result.mode === 'custom' ? 'draft' : 'sent', items: opts.items,
       })
       state.quotes.push({ ...doc, id, createdAt: now(), updatedAt: now(), sentAt: doc.status === 'sent' ? now() : null, trace: structuredClone(result) })
       return id

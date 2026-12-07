@@ -7,7 +7,11 @@ import { randomUUID } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { RateItem, RateSettings, RateTable } from './engine/types.js'
 import { baselineOf, EDITABLE, type QuoteDoc, type StaffRole } from './desk.js'
-import type { MemoryData, MemoryQuote, StoredAnswers } from './store.js'
+import type { MemoryData, MemoryQuote, RequestRecord, StoredAnswers } from './store.js'
+
+export type OrgInfo = NonNullable<RequestRecord['org']>
+// Staff marked this client as paying against an LPO or by bank transfer: no online deposit
+export const PAY_LPO_FLAG = 'pay:lpo'
 
 export interface StaffMember {
   userId: string
@@ -35,6 +39,7 @@ export interface RequestContext {
   flags: string[]
   answers: StoredAnswers
   latestQuoteId: string | null
+  org?: OrgInfo | null
 }
 
 export interface LinkHit {
@@ -47,6 +52,7 @@ export interface LinkHit {
   flags: string[]
   // Set when a newer version of this quote has been sent
   replacedAt: string | null
+  org?: OrgInfo | null
 }
 
 export interface RateTableMeta {
@@ -99,6 +105,9 @@ export interface DeskStore {
   updateLead(id: string, patch: { stage?: LeadStage; ownerStaffId?: string | null }, actorId: string): Promise<LeadBasic>
   addNote(leadId: string, actorId: string, body: string): Promise<{ id: string; createdAt: string }>
   setQuoteLost(id: string, actorId: string, reason: string): Promise<void>
+  // Phase C: the organisation a request is for, and how it pays (audited on the lead)
+  setRequestOrg(requestId: string, org: OrgInfo | null, actorId: string): Promise<void>
+  setPayByLpo(requestId: string, on: boolean, actorId: string): Promise<void>
 
   rateTables(): Promise<RateTableMeta[]>
   rateTable(id: string): Promise<FullRateTable | null>
@@ -169,7 +178,7 @@ export function memoryDeskStore(data: () => MemoryData): DeskStore {
       const r = d().requests.find(x => x.id === id)
       if (!r) return null
       const latest = d().quotes.filter(q => q.requestId === id).sort((a, b) => b.version - a.version)[0]
-      return { id: r.id, leadId: r.leadId, moduleKey: r.moduleKey, clientType: r.clientType, flags: [...r.flags], answers: structuredClone(r.answers), latestQuoteId: latest?.id ?? null }
+      return { id: r.id, leadId: r.leadId, moduleKey: r.moduleKey, clientType: r.clientType, flags: [...r.flags], answers: structuredClone(r.answers), latestQuoteId: latest?.id ?? null, org: r.org ? { ...r.org } : null }
     },
     async quote(id) {
       const q = d().quotes.find(x => x.id === id)
@@ -190,7 +199,7 @@ export function memoryDeskStore(data: () => MemoryData): DeskStore {
       Object.assign(q, {
         status: doc.status, currency: doc.currency, vatCharged: doc.vatCharged, depositBp: doc.depositBp, validUntil: doc.validUntil,
         discountReason: doc.discountReason, discountApprovedBy: doc.discountApprovedBy, clientNote: doc.clientNote,
-        options: structuredClone(doc.options), warnings: structuredClone(doc.warnings), updatedAt: now(),
+        options: structuredClone(doc.options), warnings: structuredClone(doc.warnings), items: structuredClone(doc.items), updatedAt: now(),
       })
       audit(actorId, 'quote', q.id, a.action, before, toDoc(q), a.reason ?? null)
       return q.id
@@ -224,6 +233,19 @@ export function memoryDeskStore(data: () => MemoryData): DeskStore {
       d().links.push({ id: randomUUID(), quoteId: id, tokenHash: link.tokenHash, channel: link.channel, createdBy: actorId, createdAt: now(), expiresAt: link.expiresAt, revokedAt: null, firstViewedAt: null, lastViewedAt: null, views: 0 })
       audit(actorId, 'quote', id, `sent_${link.channel}`, { status: before }, { status: q.status }, null)
     },
+    async setRequestOrg(requestId, org, actorId) {
+      const r = d().requests.find(x => x.id === requestId)
+      if (!r) throw new DeskError('not_found')
+      audit(actorId, 'lead', r.leadId ?? requestId, 'organisation_changed', r.org ?? null, org, null)
+      r.org = org
+    },
+    async setPayByLpo(requestId, on, actorId) {
+      const r = d().requests.find(x => x.id === requestId)
+      if (!r) throw new DeskError('not_found')
+      if (r.flags.includes(PAY_LPO_FLAG) === on) return
+      r.flags = on ? [...r.flags, PAY_LPO_FLAG] : r.flags.filter(f => f !== PAY_LPO_FLAG)
+      audit(actorId, 'lead', r.leadId ?? requestId, on ? 'pay_by_lpo_on' : 'pay_by_lpo_off', null, null, null)
+    },
     async findLink(tokenHash) {
       const link = d().links.find(l => l.tokenHash === tokenHash)
       if (!link) return null
@@ -233,7 +255,7 @@ export function memoryDeskStore(data: () => MemoryData): DeskStore {
       const newer = d().quotes.filter(x => x.requestId === q.requestId && x.version > q.version && x.sentAt).sort((a, b) => a.version - b.version)[0]
       return {
         linkId: link.id, expiresAt: link.expiresAt, revoked: !!link.revokedAt, quote: toDoc(q),
-        lead: q.leadId ? leadBasic(q.leadId) : null, moduleKey: r?.moduleKey ?? null, flags: r?.flags ?? [],
+        lead: q.leadId ? leadBasic(q.leadId) : null, moduleKey: r?.moduleKey ?? null, flags: r?.flags ?? [], org: r?.org ? { ...r.org } : null,
         replacedAt: q.status === 'superseded' ? newer?.sentAt ?? q.updatedAt : null,
       }
     },
@@ -352,19 +374,53 @@ export function supabaseDeskStore(db: SupabaseClient): DeskStore {
     if (error) rethrow(fn, error)
     return data as T
   }
+  // Migration 013 columns; null (not an error) on a database that has not run it yet
+  const orgOf = async (requestId: string): Promise<OrgInfo | null> => {
+    const { data, error } = await db.from('qe_quote_requests').select('organisation, contact_role, contact_title').eq('id', requestId).maybeSingle()
+    if (error || !data || (!data.organisation && !data.contact_role)) return null
+    return { name: data.organisation ?? null, role: data.contact_role ?? null, title: data.contact_title ?? null }
+  }
+  const leadAudit = (actorId: string, requestId: string, leadId: string | null, action: string, before: unknown, after: unknown) =>
+    call('qe_desk_audit', { p_actor: actorId, p_type: 'lead', p_id: leadId ?? requestId, p_action: action, p_before: before ?? null, p_after: after ?? null, p_reason: null })
   return {
+    async setRequestOrg(requestId, org, actorId) {
+      const { data: before, error: readErr } = await db.from('qe_quote_requests').select('lead_id, organisation, contact_role, contact_title').eq('id', requestId).maybeSingle()
+      if (readErr) rethrow('set organisation', readErr)
+      if (!before) throw new DeskError('not_found')
+      const { error } = await db.from('qe_quote_requests')
+        .update({ organisation: org?.name ?? null, contact_role: org?.role ?? null, contact_title: org?.title ?? null }).eq('id', requestId)
+      if (error) rethrow('set organisation', error)
+      await leadAudit(actorId, requestId, before.lead_id, 'organisation_changed',
+        { name: before.organisation, role: before.contact_role, title: before.contact_title }, org)
+    },
+    async setPayByLpo(requestId, on, actorId) {
+      const { data: r, error: readErr } = await db.from('qe_quote_requests').select('lead_id, flags').eq('id', requestId).maybeSingle()
+      if (readErr) rethrow('pay by lpo', readErr)
+      if (!r) throw new DeskError('not_found')
+      const flags: string[] = r.flags ?? []
+      if (flags.includes(PAY_LPO_FLAG) === on) return
+      const { error } = await db.from('qe_quote_requests')
+        .update({ flags: on ? [...flags, PAY_LPO_FLAG] : flags.filter(f => f !== PAY_LPO_FLAG) }).eq('id', requestId)
+      if (error) rethrow('pay by lpo', error)
+      await leadAudit(actorId, requestId, r.lead_id, on ? 'pay_by_lpo_on' : 'pay_by_lpo_off', null, null)
+    },
     staff: async userId => (await call<StaffMember | null>('qe_desk_staff', { p_user: userId })) ?? null,
     staffList: () => call('qe_desk_staff_list'),
     lead: async id => (await call<LeadBasic | null>('qe_desk_lead', { p_id: id })) ?? null,
     latestRequestId: async leadId => (await call<string | null>('qe_desk_latest_request', { p_lead: leadId })) ?? null,
-    request: async id => (await call<RequestContext | null>('qe_desk_request', { p_id: id })) ?? null,
+    request: async id => {
+      const r = await call<RequestContext | null>('qe_desk_request', { p_id: id })
+      return r ? { ...r, org: await orgOf(id) } : null
+    },
     quote: async id => normaliseDoc(await call('qe_desk_quote', { p_id: id })),
     saveQuote: (doc, actorId, a) => call('qe_desk_save_quote', { p_doc: doc, p_trace: null, p_actor: actorId, p_action: a.action, p_reason: a.reason ?? null }),
     decideApproval: (id, actorId, approve, reason) => call('qe_desk_decide_approval', { p_id: id, p_actor: actorId, p_approve: approve, p_reason: reason }),
     markSent: (id, actorId, link) => call('qe_desk_mark_sent', { p_id: id, p_actor: actorId, p_token_hash: link.tokenHash, p_channel: link.channel, p_expires: link.expiresAt }),
     async findLink(tokenHash) {
       const hit = await call<any>('qe_desk_find_link', { p_token_hash: tokenHash })
-      return hit ? { ...hit, quote: normaliseDoc(hit.quote)! } : null
+      if (!hit) return null
+      const quote = normaliseDoc(hit.quote)!
+      return { ...hit, quote, org: await orgOf(quote.requestId) }
     },
     linkSeen: linkId => call('qe_desk_link_seen', { p_link: linkId }),
     updateLead: (id, patch, actorId) => call('qe_desk_update_lead', { p_id: id, p_patch: patch, p_actor: actorId }),

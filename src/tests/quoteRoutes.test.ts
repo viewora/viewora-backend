@@ -215,3 +215,46 @@ test('quote API: vehicles are priced', async () => {
   assert.equal(done.statusCode, 200)
   assert.ok(done.json().result.options.length >= 1)
 })
+
+test('quote API: extra properties are checked on the server', async () => {
+  const { fastify } = await app()
+  const { token } = await start(fastify)
+  await patch(fastify, token, contact)
+  const studio = { moduleKey: 'homes', details: { size: 'studio', purpose: 'let' }, addons: {} }
+
+  // A wrong answer names the property and the field
+  const bad = await patch(fastify, token, { step: 'items', items: [studio, { moduleKey: 'homes', details: { size: 'castle' }, addons: {} }] })
+  assert.equal(bad.statusCode, 400)
+  assert.ok(bad.json().fields.some((f: any) => f.field === 'items.1.size'))
+  // An add-on the property's type does not offer
+  const addon = await patch(fastify, token, { step: 'items', items: [{ ...studio, addons: { airbnb_pro_pack: 1 } }] })
+  assert.equal(addon.statusCode, 400)
+  assert.equal(addon.json().fields[0].field, 'items.0.airbnb_pro_pack')
+  // Unknown industry, and more than ten properties in all
+  assert.equal((await patch(fastify, token, { step: 'items', items: [{ ...studio, moduleKey: 'spaceships' }] })).statusCode, 400)
+  assert.equal((await patch(fastify, token, { step: 'items', items: Array.from({ length: 10 }, () => studio) })).statusCode, 400)
+  assert.equal((await patch(fastify, token, { step: 'items', items: Array.from({ length: 9 }, () => studio) })).statusCode, 200)
+
+  // Removing every extra property brings back a one-property quote
+  assert.equal((await patch(fastify, token, { step: 'items', items: [] })).statusCode, 200)
+  await patch(fastify, token, { step: 'details', details: { size: 'studio', purpose: 'let' } })
+  const done = await patch(fastify, token, { step: 'where', location: { town: 'Nairobi' }, timing: 'planning' })
+  assert.equal(done.json().result.items, undefined)
+  assert.deepEqual(done.json().result.options.map((o: any) => o.lines.some((l: any) => 'item' in l)), [false, false, false])
+})
+
+test('quote API: a property keeps its place unless its type changes', async () => {
+  const { fastify, store } = await app()
+  const { token } = await start(fastify)
+  await patch(fastify, token, contact)
+  await patch(fastify, token, { step: 'details', details: { size: 'studio', purpose: 'let' } })
+  const studio = { moduleKey: 'homes', details: { size: 'studio', purpose: 'let' }, addons: {} }
+  await patch(fastify, token, { step: 'items', items: [studio] })
+  await patch(fastify, token, { step: 'where', location: { town: 'Nairobi' }, itemLocations: [{ town: 'Naivasha' }], timing: 'planning' })
+  // Same type, new answers: Naivasha stays
+  await patch(fastify, token, { step: 'items', items: [{ ...studio, details: { size: '1br', purpose: 'let' } }] })
+  assert.equal((store.dump() as any).requests[0].answers.items[0].location.town, 'Naivasha')
+  // Different type: it needs its place asked again
+  await patch(fastify, token, { step: 'items', items: [{ moduleKey: 'hotels', details: { kind: 'hotel', rooms_hotel: '50' }, addons: {} }] })
+  assert.equal((store.dump() as any).requests[0].answers.items[0].location, undefined)
+})

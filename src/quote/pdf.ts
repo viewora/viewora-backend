@@ -41,8 +41,14 @@ export function renderQuotePdf(quote: PublicQuote, opts: { whatsapp: string; str
   doc.font('b').fontSize(11).text(t.title, M, M + 4, { width: W, align: 'right' })
   doc.font('r').fontSize(9).fillColor(DIM).text(`${t.reference} ${quote.ref}`, M, M + 20, { width: W, align: 'right', ...num })
   doc.moveDown(2)
-  const prepared = quote.firstName ? render(t.preparedFor, { name: quote.firstName, industry: quote.industry ?? '' }) : quote.industry ?? ''
+  const prepared = quote.organisation ? render(t.preparedForOrg, { organisation: quote.organisation, industry: quote.industry ?? '' })
+    : quote.firstName ? render(t.preparedFor, { name: quote.firstName, industry: quote.industry ?? '' }) : quote.industry ?? ''
   doc.font('r').fontSize(12).fillColor(INK).text(prepared, M)
+  // Organisations: who it is for, by role or their own title
+  if (quote.attention?.name && (quote.attention.title || quote.attention.role)) {
+    const role = quote.attention.title ?? t.roles[quote.attention.role!] ?? ''
+    doc.font('r').fontSize(10).fillColor(DIM).text(render(t.attention, { name: quote.attention.name, role }), M)
+  }
   doc.moveDown(0.4)
   const meta = [
     quote.sentAt ? `${t.date}: ${longDate(quote.sentAt)}` : null,
@@ -83,7 +89,17 @@ export function renderQuotePdf(quote: PublicQuote, opts: { whatsapp: string; str
     rule()
     doc.moveDown(0.4)
 
+    // Several properties: each one's lines under its own heading
+    const titles = new Map((quote.items ?? []).map(i => [i.item, i.title]))
+    let current: number | null | undefined
     for (const l of o.lines) {
+      if (titles.size && l.item && l.item !== current) {
+        current = l.item
+        ensure(34)
+        if (doc.y > head + 30) doc.moveDown(0.3)
+        doc.font('b').fontSize(9.5).fillColor(INK).text(`${l.item}. ${titles.get(l.item) ?? ''}`, M, doc.y, { width: W })
+        doc.moveDown(0.25)
+      }
       ensure(18)
       const y = doc.y
       doc.font('r').fontSize(9.5).fillColor(INK)
@@ -111,7 +127,7 @@ export function renderQuotePdf(quote: PublicQuote, opts: { whatsapp: string; str
     }
     if (quote.vatCharged) sum(render(t.vat, { rate: String((quote.vatRateBp ?? 0) / 100) }), money(o.vat))
     sum(t.total, money(o.total), true)
-    if (o.deposit) {
+    if (o.deposit && quote.payBy !== 'lpo') {
       sum(render(t.deposit, { percent: String((quote.depositBp ?? 0) / 100) }), money(o.deposit))
       sum(t.balance, money(o.total - o.deposit))
     }
@@ -121,7 +137,7 @@ export function renderQuotePdf(quote: PublicQuote, opts: { whatsapp: string; str
 
   ensure(70)
   doc.font('r').fontSize(9).fillColor(DIM)
-  doc.text(t.terms, M, doc.y, { width: W })
+  doc.text(quote.payBy === 'lpo' ? t.payByLpo : t.terms, M, doc.y, { width: W })
   doc.moveDown(0.3)
   doc.text(t.notInvoice, M, doc.y, { width: W })
   doc.moveDown(0.3)

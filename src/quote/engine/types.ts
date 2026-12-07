@@ -156,6 +156,7 @@ export interface Line {
   amount: number
   tbc?: boolean             // price confirmed by staff (far travel)
   note?: string
+  item?: number             // which property in a multi-property request (1-based); absent for one property
 }
 
 export type Tier = 'essential' | 'standard' | 'premium' | 'estimate' | 'draft'
@@ -202,4 +203,18 @@ export interface PriceResult {
   travelZone: string | null
   hosting: { includedMonths: number; renewal: number | null }
   flags: string[]
+  // Several properties in one request: each one's own result, in order.
+  // Absent when the request has one property (the result is exactly price()'s).
+  items?: BasketItem[]
+}
+
+export interface BasketItem {
+  item: number              // 1-based, matches Line.item
+  moduleKey: string
+  moduleVersion: number
+  mode: ResultMode
+  total: number | null      // this property's standard (or estimate low) total; null when staff price it
+  totalHigh?: number
+  travelZone: string | null
+  missing: string[]
 }
