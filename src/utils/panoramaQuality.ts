@@ -3,7 +3,9 @@ import { frameStats, type FrameStats } from './spinEnhance.js'
 
 export type PanoramaQualityLook = 'balanced' | 'bright' | 'original'
 export const PANORAMA_QUALITY_LOOKS: PanoramaQualityLook[] = ['balanced', 'bright', 'original']
-export const PANORAMA_QUALITY_VERSION = 1
+// Bump whenever the rendered tile treatment changes so variants are auditable
+// and can never be confused with an older finish in logs or caches.
+export const PANORAMA_QUALITY_VERSION = 2
 
 export type PanoramaQualityPlan = {
   look: PanoramaQualityLook

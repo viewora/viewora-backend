@@ -30,7 +30,7 @@ function fakeSupabase(writes: any[]) {
   return { from: () => chain }
 }
 
-test('tiles are cut from a lossless intermediate, sized right, and carry no metadata', async () => {
+test('enhanced tiles are cut from a lossless intermediate, sized right, and carry no metadata', async () => {
   const jpeg = await cameraPanorama()
   const realFetch = globalThis.fetch
   globalThis.fetch = (async () => new Response(new Uint8Array(jpeg))) as any
@@ -40,6 +40,7 @@ test('tiles are cut from a lossless intermediate, sized right, and carry no meta
   try {
     await processTileScene(s3, fakeSupabase(writes), {
       sceneId: 'scene-q', spaceId: 'space-q', rawImageUrl: 'https://media.viewora.software/raw/pano.jpg',
+      variant: 'quality-test', qualityLook: 'balanced',
     })
   } finally {
     globalThis.fetch = realFetch
@@ -51,10 +52,11 @@ test('tiles are cut from a lossless intermediate, sized right, and carry no meta
   assert.equal(full.length, 32)
   assert.equal(medium.length, 32)
 
-  const fullTile = await sharp(uploads.get('spaces/space-q/scenes/scene-q/tiles/0_0.webp')!.body).metadata()
+  const prefix = 'spaces/space-q/scenes/scene-q/v/quality-test'
+  const fullTile = await sharp(uploads.get(`${prefix}/tiles/0_0.webp`)!.body).metadata()
   assert.equal(fullTile.format, 'webp')
   assert.deepEqual([fullTile.width, fullTile.height], [640, 640])
-  const medTile = await sharp(uploads.get('spaces/space-q/scenes/scene-q/tiles_medium/0_0.webp')!.body).metadata()
+  const medTile = await sharp(uploads.get(`${prefix}/tiles_medium/0_0.webp`)!.body).metadata()
   assert.deepEqual([medTile.width, medTile.height], [512, 512])
 
   for (const [key, { body }] of uploads) {

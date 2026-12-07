@@ -16,6 +16,11 @@ import {
   planPanoramaQuality,
   type PanoramaQualityLook,
 } from './panoramaQuality.js'
+import {
+  QUALITY_FULL_SHARPEN,
+  QUALITY_MEDIUM_SHARPEN,
+  seamSafeSharpenedTile,
+} from './panoramaTileEnhance.js'
 
 const MEDIUM_MAX_WIDTH = 4096
 const MEDIUM_MAX_HEIGHT = 2048
@@ -83,6 +88,7 @@ export async function processTileScene(
   const processedPath = path.join(tempDir, 'input.processed.tif')
   const mediumPath    = path.join(tempDir, 'input.medium.tif')
   const thumbPath     = path.join(tempDir, 'thumbnail.jpg')
+  const thumbSourcePath = path.join(tempDir, 'thumbnail.source.tif')
 
   const bucket  = process.env.R2_BUCKET_NAME!
   // Ensure we use the custom domain for public URLs
@@ -148,10 +154,28 @@ export async function processTileScene(
 
     // 3c. Thumbnail 2048×1024 — used as PSV baseUrl (visible during tile loading)
     console.log(`[TILE] >>> STEP 6: Generating thumbnail...`);
-    await sharp(processedPath)
-      .resize(2048, 1024, { fit: 'cover', withoutEnlargement: true })
-      .jpeg({ quality: 92, progressive: true })
-      .toFile(thumbPath)
+    if (qualityLook) {
+      await sharp(processedPath)
+        .resize(2048, 1024, { fit: 'cover', withoutEnlargement: true, kernel: 'lanczos3' })
+        .tiff(LOSSLESS)
+        .toFile(thumbSourcePath)
+      const thumbMeta = await sharp(thumbSourcePath).metadata()
+      const thumbW = thumbMeta.width!
+      const thumbH = thumbMeta.height!
+      const crispPreview = await seamSafeSharpenedTile(
+        thumbSourcePath,
+        thumbW,
+        thumbH,
+        { left: 0, top: 0, width: thumbW, height: thumbH },
+        QUALITY_MEDIUM_SHARPEN,
+      )
+      await crispPreview.jpeg({ quality: 93, progressive: true, chromaSubsampling: '4:4:4' }).toFile(thumbPath)
+    } else {
+      await sharp(processedPath)
+        .resize(2048, 1024, { fit: 'cover', withoutEnlargement: true })
+        .jpeg({ quality: 92, progressive: true })
+        .toFile(thumbPath)
+    }
     console.log(`[TILE] >>> STEP 7: Thumbnail generated`);
 
     const thumbKey = `${sceneKey}/thumbnail.jpg`
@@ -232,11 +256,10 @@ export async function processTileScene(
         const key  = `${sceneKey}/tiles/${col}_${row}.webp`
 
         tileJobs.push(async () => {
-          const buf = await image
-            .clone()
-            .extract({ left, top, width: w, height: h })
-            .webp(FULL_TILE_WEBP)
-            .toBuffer()
+          const tile = qualityLook
+            ? await seamSafeSharpenedTile(processedPath, imgW, imgH, { left, top, width: w, height: h }, QUALITY_FULL_SHARPEN)
+            : image.clone().extract({ left, top, width: w, height: h })
+          const buf = await tile.webp(FULL_TILE_WEBP).toBuffer()
           // Retry up to 3 times with exponential backoff so a single R2 blip
           // doesn't force a full re-tile of all 72+ tiles.
           let lastErr: unknown
@@ -271,11 +294,12 @@ export async function processTileScene(
     // some sharpness for dramatically reduced bandwidth and VRAM usage.
     const mMaxW = Math.min(imgW, MEDIUM_MAX_WIDTH)
     const mMaxH = Math.min(imgH, MEDIUM_MAX_HEIGHT)
-    await sharp(processedPath)
+    let medium = sharp(processedPath)
       .resize(mMaxW, mMaxH, { fit: 'fill', withoutEnlargement: true, kernel: 'lanczos3' })
-      .sharpen(MEDIUM_SHARPEN)
-      .tiff(LOSSLESS)
-      .toFile(mediumPath)
+    // Enhanced variants sharpen with wrapped per-tile context below. Existing
+    // uploads retain their established whole-medium behaviour unchanged.
+    if (!qualityLook) medium = medium.sharpen(MEDIUM_SHARPEN)
+    await medium.tiff(LOSSLESS).toFile(mediumPath)
 
     const mediumMeta = await sharp(mediumPath).metadata()
     const mW = mediumMeta.width  ?? mMaxW
@@ -295,11 +319,10 @@ export async function processTileScene(
         const h    = Math.min(mTileH, mH - top)
         const key  = `${sceneKey}/tiles_medium/${col}_${row}.webp`
         mediumJobs.push(async () => {
-          const buf = await mediumImage
-            .clone()
-            .extract({ left, top, width: w, height: h })
-            .webp(MEDIUM_TILE_WEBP)
-            .toBuffer()
+          const tile = qualityLook
+            ? await seamSafeSharpenedTile(mediumPath, mW, mH, { left, top, width: w, height: h }, QUALITY_MEDIUM_SHARPEN)
+            : mediumImage.clone().extract({ left, top, width: w, height: h })
+          const buf = await tile.webp(MEDIUM_TILE_WEBP).toBuffer()
           let lastErr: unknown
           for (let attempt = 0; attempt < 3; attempt++) {
             try {
