@@ -10,6 +10,12 @@ import path from 'path'
 import fs from 'fs/promises'
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3'
 import { TILE_SIZE, fullResGrid } from './tileGrid.js'
+import {
+  applyPanoramaQuality,
+  measurePanoramaQuality,
+  planPanoramaQuality,
+  type PanoramaQualityLook,
+} from './panoramaQuality.js'
 
 const MEDIUM_MAX_WIDTH = 4096
 const MEDIUM_MAX_HEIGHT = 2048
@@ -67,10 +73,10 @@ export async function processTileScene(
   supabase: any,
   // variant: set when re-tiling an existing scene (AI photo edit / revert). Tiles are cached
   // as immutable, so a new version must live at new URLs or viewers keep the old image.
-  job: { sceneId: string; rawImageUrl: string; spaceId: string; variant?: string },
+  job: { sceneId: string; rawImageUrl: string; spaceId: string; variant?: string; qualityLook?: PanoramaQualityLook },
   redis?: { del: (key: string) => Promise<any> } | null,
 ) {
-  const { sceneId, rawImageUrl, spaceId, variant } = job
+  const { sceneId, rawImageUrl, spaceId, variant, qualityLook } = job
   const sceneKey = `spaces/${spaceId}/scenes/${sceneId}${variant ? `/v/${variant}` : ''}`
   const tempDir       = path.join(TEMP_DIR, sceneId)
   const inputPath     = path.join(tempDir, 'input.jpg')
@@ -117,14 +123,27 @@ export async function processTileScene(
     const capturedAt = rawMeta.exif ? parseExifCaptureDate(rawMeta.exif) : null
     if (capturedAt) console.log(`[TILE] Capture date from EXIF: ${capturedAt.toISOString()}`)
 
-    // 3. Strip EXIF/GPS metadata and apply a very light saturation lift, in one
-    // lossless pass. Insta360 JPEGs are already display-calibrated; gamma
-    // correction hurts sharpness.
+    // 3. Strip EXIF/GPS metadata and, for an owner-selected quality finish,
+    // apply one conservative global grade. Point-wise operations are identical
+    // at x=0 and x=width, so they cannot create a panorama seam.
     console.log(`[TILE] >>> STEP 4: Stripping metadata + tone-mapping (lossless)...`);
-    await sharp(inputPath)
-      .modulate({ saturation: 1.04 })
-      .tiff(LOSSLESS)
-      .toFile(processedPath)
+    let processed = sharp(inputPath, { limitInputPixels: false })
+    if (qualityLook) {
+      const qualityPlan = planPanoramaQuality(await measurePanoramaQuality(inputPath), qualityLook)
+      processed = applyPanoramaQuality(processed, qualityPlan)
+      console.log('[TILE] Panorama quality plan', {
+        sceneId,
+        look: qualityPlan.look,
+        mean: Math.round(qualityPlan.measured.mean),
+        low: qualityPlan.measured.low,
+        high: qualityPlan.measured.high,
+        gain: qualityPlan.gain,
+      })
+    } else {
+      // Preserve the existing upload look until the owner chooses a finish.
+      processed = processed.modulate({ saturation: 1.04 })
+    }
+    await processed.tiff(LOSSLESS).toFile(processedPath)
     console.log(`[TILE] >>> STEP 5: Processed image ready`);
 
     // 3c. Thumbnail 2048×1024 — used as PSV baseUrl (visible during tile loading)

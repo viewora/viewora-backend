@@ -9,6 +9,12 @@ import { consumeAi, getAiUsage, AiLimitError } from '../utils/aiUsage.js'
 import { previewEdit, renderRegionPreview } from '../utils/aiImageEdit.js'
 import { decodeEquirect, renderPanoViews, rgbToJpeg, yawPitchToViewPoint, VIEW_YAWS_DEG } from '../utils/panoViews.js'
 import { clean, toProposals, MAX_ACTIONS, type Ctx } from '../utils/aiProposals.js'
+import { checkUserQuota } from '../utils/quotas.js'
+import {
+  PANORAMA_QUALITY_LOOKS,
+  PANORAMA_QUALITY_VERSION,
+  type PanoramaQualityLook,
+} from '../utils/panoramaQuality.js'
 
 // AI assistant: the owner types what they want — for the whole tour, the scene
 // they're looking at, or an area they drew on the photo — and gets back a list
@@ -22,6 +28,7 @@ import { clean, toProposals, MAX_ACTIONS, type Ctx } from '../utils/aiProposals.
 
 const MAX_SCENES   = 20
 const TOUR_IMAGE_W = 768
+const MAX_QUALITY_SCENES = 60
 
 const sphericalPoint = z.object({ yaw: z.number().min(-Math.PI - 0.01).max(Math.PI + 0.01), pitch: z.number().min(-Math.PI / 2).max(Math.PI / 2) })
 const regionSchema   = z.object({ corners: z.array(sphericalPoint).length(4) })
@@ -37,6 +44,9 @@ const assistantBodySchema = z.object({
 const imageEditBodySchema = z.object({
   instruction: z.string().trim().min(3).max(500),
   corners:     z.array(sphericalPoint).length(4),
+})
+const qualityBodySchema = z.object({
+  look: z.enum(PANORAMA_QUALITY_LOOKS as [PanoramaQualityLook, ...PanoramaQualityLook[]]),
 })
 
 const spaceParamsSchema = z.object({ spaceId: z.string().uuid() })
@@ -123,6 +133,80 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
   // Monthly allowance + what's used, for the editor's usage meter
   fastify.get('/ai/usage', { preHandler: [fastify.authenticate] }, async (req, reply) => {
     return reply.send(await getAiUsage(fastify, (req.user as any).sub))
+  })
+
+  // ── Deterministic panorama finish: no generative model and no AI credits ──
+  fastify.post('/scenes/:sceneId/ai/quality', {
+    preHandler: [fastify.authenticate],
+    config: { rateLimit: { max: 8, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const userId = (req.user as any).sub
+    const params = parseWithSchema(reply, sceneParamsSchema, (req as any).params)
+    if (!params) return
+    const body = parseWithSchema(reply, qualityBodySchema, req.body)
+    if (!body) return
+
+    const quota = await checkUserQuota(fastify, userId)
+    if (!quota.canWrite) return reply.code(403).send({ statusMessage: 'Your plan does not allow changes right now. Please renew to continue.' })
+    const scene = await ownedScene(params.sceneId, userId)
+    if (!scene) return reply.code(404).send({ statusMessage: 'Scene not found' })
+    if (!scene.raw_image_url || scene.status !== 'ready') return reply.code(400).send({ statusMessage: 'This scene is still processing. Try again when it is ready.' })
+    if (!fastify.uploadQueue) return reply.code(503).send({ statusMessage: 'Photo finishing is unavailable right now.' })
+
+    const variant = `quality-v${PANORAMA_QUALITY_VERSION}-${body.look}-${randomUUID()}`
+    await fastify.uploadQueue.add('tile-scene', {
+      sceneId: scene.id,
+      rawImageUrl: scene.raw_image_url,
+      spaceId: scene.space_id,
+      userId,
+      variant,
+      qualityLook: body.look,
+    }, { attempts: 3, backoff: { type: 'exponential', delay: 5000 } })
+    return reply.code(202).send({ variant, look: body.look })
+  })
+
+  fastify.post('/spaces/:spaceId/ai/quality', {
+    preHandler: [fastify.authenticate],
+    config: { rateLimit: { max: 3, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const userId = (req.user as any).sub
+    const params = parseWithSchema(reply, spaceParamsSchema, (req as any).params)
+    if (!params) return
+    const body = parseWithSchema(reply, qualityBodySchema, req.body)
+    if (!body) return
+
+    const quota = await checkUserQuota(fastify, userId)
+    if (!quota.canWrite) return reply.code(403).send({ statusMessage: 'Your plan does not allow changes right now. Please renew to continue.' })
+    const { data: space } = await fastify.supabase.from('properties').select('id').eq('id', params.spaceId).eq('user_id', userId).maybeSingle()
+    if (!space) return reply.code(404).send({ statusMessage: 'Space not found.' })
+    if (!fastify.uploadQueue) return reply.code(503).send({ statusMessage: 'Photo finishing is unavailable right now.' })
+
+    const { data: scenes, error: scenesError } = await fastify.supabase
+      .from('scenes')
+      .select('id, raw_image_url')
+      .eq('space_id', params.spaceId)
+      .eq('status', 'ready')
+      .not('raw_image_url', 'is', null)
+      .order('order_index', { ascending: true })
+      .limit(MAX_QUALITY_SCENES + 1)
+    if (scenesError) return reply.code(500).send({ statusMessage: 'Could not load the tour scenes.' })
+    if (!scenes?.length) return reply.code(400).send({ statusMessage: 'This tour has no ready scenes to finish.' })
+    if (scenes.length > MAX_QUALITY_SCENES) {
+      return reply.code(400).send({ statusMessage: `A whole-tour finish supports up to ${MAX_QUALITY_SCENES} scenes at once. Finish smaller groups scene by scene.` })
+    }
+
+    await Promise.all(scenes.map(scene => {
+      const variant = `quality-v${PANORAMA_QUALITY_VERSION}-${body.look}-${randomUUID()}`
+      return fastify.uploadQueue!.add('tile-scene', {
+        sceneId: scene.id,
+        rawImageUrl: scene.raw_image_url,
+        spaceId: params.spaceId,
+        userId,
+        variant,
+        qualityLook: body.look,
+      }, { attempts: 3, backoff: { type: 'exponential', delay: 5000 } })
+    }))
+    return reply.code(202).send({ queued: scenes.length, look: body.look })
   })
 
   fastify.post('/spaces/:spaceId/ai/assistant', {

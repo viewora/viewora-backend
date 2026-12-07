@@ -101,8 +101,8 @@ async function processUploadJob(job: any) {
 
   // Route tile-scene jobs to the tile processor
   if (job.name === 'tile-scene') {
-    const { sceneId, rawImageUrl, spaceId, variant } = job.data
-    await processTileScene(fastify.s3, fastify.supabase, { sceneId, rawImageUrl, spaceId, variant }, redis)
+    const { sceneId, rawImageUrl, spaceId, variant, qualityLook } = job.data
+    await processTileScene(fastify.s3, fastify.supabase, { sceneId, rawImageUrl, spaceId, variant, qualityLook }, redis)
     return
   }
 
