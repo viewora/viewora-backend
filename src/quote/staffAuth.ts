@@ -12,7 +12,7 @@ import type { DeskStore } from './deskStore.js'
 
 export type Permission = 'leads:read' | 'leads:write' | 'quotes:write' | 'quotes:approve' | 'rates:read' | 'rates:write'
   | 'jobs:read' | 'jobs:write' | 'payments:write' | 'jobs:export' | 'settings:write' | 'templates:write'
-  | 'partners:write' | 'commission:read' | 'reports:read' | 'tours:deliver' | 'tours:undo'
+  | 'partners:write' | 'commission:read' | 'reports:read' | 'tours:deliver' | 'tours:undo' | 'leads:delete'
 
 export const PERMISSIONS: Record<Permission, StaffRole[]> = {
   'leads:read': ['admin', 'sales', 'viewer'],
@@ -37,6 +37,8 @@ export const PERMISSIONS: Record<Permission, StaffRole[]> = {
   // Sending a finished tour to the client; moving one back is admin-only
   'tours:deliver': ['admin', 'sales'],
   'tours:undo': ['admin'],
+  // Deleting a person's details cannot be undone (owner's decision: admins only)
+  'leads:delete': ['admin'],
 }
 
 export interface QuoteStaff {

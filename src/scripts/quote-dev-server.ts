@@ -24,6 +24,7 @@ import { CONSENT_EN } from '../quote/seed/consent.js'
 import { memoryFollowupStore } from '../quote/followupStore.js'
 import { messagingDeps, runFollowups } from '../quote/messaging.js'
 import fs from 'node:fs'
+import { memoryPrivacyStore } from '../quote/privacyStore.js'
 
 process.env.ADMIN_SECRET ||= 'dev-secret'
 const DEV_ADMIN_ID = '00000000-0000-4000-8000-000000000001'
@@ -147,6 +148,7 @@ const fakeAiDraft = async ({ user }: { user: string }) => {
 }
 await app.register(quoteAdminRoutes, {
   prefix: '/admin/quote', store, desk, jobs, payments, followups, adminStore: memoryAdminStore(() => store.dump()),
+  privacy: memoryPrivacyStore(() => store.dump()),
   ...(process.env.GEMINI_API_KEY ? {} : { aiDraft: fakeAiDraft }),
   messagesLive: false, publicUrl, now: clock, studioUserId: DEV_STUDIO_ID,
 })
