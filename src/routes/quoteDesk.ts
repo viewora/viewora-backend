@@ -25,7 +25,7 @@ import { priceBasket, MAX_BASKET_ITEMS } from '../quote/engine/basket.js'
 import { basketEntries, basketTitles } from '../quote/basketAnswers.js'
 import type { RateTable } from '../quote/engine/types.js'
 import { modules } from '../quote/modules/index.js'
-import { industryLabel } from '../quote/industries.js'
+import { ORG_ROLES, industryLabel } from '../quote/industries.js'
 import { answersView } from '../quote/answersView.js'
 import { render } from '../quote/alerts.js'
 import { publicQuote } from '../quote/publicQuote.js'
@@ -187,6 +187,37 @@ export default async function quoteDeskRoutes(fastify: FastifyInstance, opts: De
       await opts.followups.stop(params.id, body.stage, request.quoteStaff!.id)
     }
     return { lead }
+  })
+
+  // PATCH /admin/quote/requests/:id/organisation: the organisation a request
+  // is for and who asked (staff fill or correct it); null fields clear it
+  fastify.patch('/requests/:id/organisation', async (request, reply) => {
+    if (!allowed(request, reply, 'leads:write')) return
+    const params = parseWithSchema(reply, id, request.params)
+    const body = params && parseWithSchema(reply, z.object({
+      name: z.string().trim().max(120).nullable(),
+      role: z.enum(ORG_ROLES).nullable(),
+      title: z.string().trim().max(60).nullable(),
+    }), request.body)
+    if (!params || !body) return
+    const name = body.name ? sanitizeLeadText(body.name, 120) || null : null
+    const title = body.role === 'other' && body.title ? sanitizeLeadText(body.title, 60) || null : null
+    const org = name || body.role ? { name, role: body.role, title } : null
+    const ok = await guard(reply, async () => { await desk.setRequestOrg(params.id, org, request.quoteStaff!.id); return true })
+    if (!ok) return
+    return { org }
+  })
+
+  // PUT /admin/quote/requests/:id/pay-by-lpo: this client pays against an LPO
+  // or by bank transfer, so the quote page shows no online deposit
+  fastify.put('/requests/:id/pay-by-lpo', async (request, reply) => {
+    if (!allowed(request, reply, 'quotes:write')) return
+    const params = parseWithSchema(reply, id, request.params)
+    const body = params && parseWithSchema(reply, z.object({ on: z.boolean() }), request.body)
+    if (!params || !body) return
+    const ok = await guard(reply, async () => { await desk.setPayByLpo(params.id, body.on, request.quoteStaff!.id); return true })
+    if (!ok) return
+    return { payByLpo: body.on }
   })
 
   // POST /admin/quote/leads/:id/notes

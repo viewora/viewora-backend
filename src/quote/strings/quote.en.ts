@@ -4,6 +4,13 @@ export const quoteStringsEn = {
   brand: 'Viewora',
   title: 'Quotation',
   preparedFor: 'Prepared for {{name}} · {{industry}}',
+  preparedForOrg: 'Prepared for {{organisation}} · {{industry}}',
+  attention: 'Attention: {{name}}, {{role}}',
+  payByLpo: 'Payment by LPO or bank transfer, as agreed. No online deposit is needed.',
+  roles: {
+    facilities: 'Facilities or estates', procurement: 'Procurement or purchasing', comms: 'Marketing or communications',
+    leadership: 'Administrator, director or owner', other: 'Contact',
+  } as Record<string, string>,
   date: 'Date',
   validUntil: 'Valid until',
   reference: 'Reference',

@@ -2,6 +2,7 @@
 // and local runs use the in-memory store while production uses Supabase
 // (qe_* tables from migration-quote-engine-001.sql).
 
+import type { OrgRole } from './industries.js'
 import type { MemoryAccounts } from './accountStore.js'
 import type { MemoryDeliveries } from './deliveryStore.js'
 import { randomUUID } from 'node:crypto'
@@ -44,6 +45,8 @@ export interface RequestRecord {
   startedAt: string
   lastSavedAt: string
   completedAt: string | null
+  // Asking for an organisation (Phase C): its name, their role, and a title when no role fits
+  org?: { name: string | null; role: OrgRole | null; title: string | null } | null
 }
 
 export type NewRequest = Pick<RequestRecord, 'moduleKey' | 'moduleVersion' | 'clientType' | 'entry' | 'abVariant' | 'device' | 'stepReached'>

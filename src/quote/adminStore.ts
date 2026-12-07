@@ -44,6 +44,8 @@ export interface LeadRow {
   ownerName: string | null
   total: number | null
   totalHigh: number | null
+  organisation?: string | null   // migration 013
+  contactRole?: string | null
 }
 
 export interface LeadSummary {
@@ -106,6 +108,7 @@ export function memoryAdminStore(data: () => MemoryData): QuoteAdminStore {
         needsApproval: d.quotes.some(x => requestIds.has(x.requestId) && x.status === 'needs_approval'),
         ownerId: l.ownerStaffId, ownerName: staffName(d, l.ownerStaffId),
         total: option?.total ?? null, totalHigh: q && option ? totalHigh(q, option.tier) : null,
+        organisation: r?.org?.name ?? null, contactRole: r?.org?.role ?? null,
       }
     }).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt) || a.leadId.localeCompare(b.leadId))
   }
@@ -122,6 +125,7 @@ export function memoryAdminStore(data: () => MemoryData): QuoteAdminStore {
         && (!f.owner || (f.owner === 'none' ? !r.ownerId : r.ownerId === f.owner))
         && (!f.status || (f.status === 'completed') === r.completed)
         && (!text || !!r.firstName?.toLowerCase().includes(text) || !!r.email?.toLowerCase().includes(text)
+          || !!r.organisation?.toLowerCase().includes(text)
           || (!!digits && !!r.whatsapp?.includes(digits))))
       const limit = Math.min(Math.max(f.limit, 1), 200)
       return { total: matched.length, rows: matched.slice(f.offset, f.offset + limit) }
@@ -143,6 +147,7 @@ export function memoryAdminStore(data: () => MemoryData): QuoteAdminStore {
           id: r.id, moduleKey: r.moduleKey, moduleVersion: r.moduleVersion, clientType: r.clientType,
           answers: r.answers, entry: r.entry, stepReached: r.stepReached, flags: r.flags, abVariant: r.abVariant,
           startedAt: r.startedAt, lastSavedAt: r.lastSavedAt, completedAt: r.completedAt,
+          organisation: r.org?.name ?? null, contactRole: r.org?.role ?? null, contactTitle: r.org?.title ?? null,
           quotes: d.quotes.filter(q => q.requestId === r.id).sort((a, b) => b.version - a.version).map(q => {
             const links = d.links.filter(k => k.quoteId === q.id)
             return {

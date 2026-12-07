@@ -19,7 +19,7 @@ import { parseWithSchema } from '../utils/validation.js'
 import { sanitizeLeadText } from '../utils/sanitize.js'
 import { sendPlainEmail } from '../email/index.js'
 import { alertConfigFromEnv, alertNewLead, type AlertConfig } from '../quote/alerts.js'
-import { CLIENT_TYPE_LABELS, PLANNED_INDUSTRIES, industryHint, industryLabel } from '../quote/industries.js'
+import { CLIENT_TYPE_LABELS, INDUSTRY_HINTS, ORG_ROLES, ORG_ROLE_LABELS, ROLE_CLIENT_TYPE, SECTORS, industryHint, industryLabel, type SectorKey } from '../quote/industries.js'
 import { supabaseDeskStore, type DeskStore } from '../quote/deskStore.js'
 import { nairobiDate } from '../quote/desk.js'
 import { trackServer } from '../utils/analytics.js'
@@ -50,8 +50,21 @@ export const fastFill = (startedAt: string, now: Date, minMs = minFillMs()) =>
   minMs > 0 && now.getTime() - Date.parse(startedAt) < minMs
 
 const clientTypeSchema = z.enum(['owner', 'agent', 'developer', 'manager', 'marketer', 'other'])
-const industryHintSchema = z.enum(PLANNED_INDUSTRIES).optional()
+const industryHintSchema = z.enum(INDUSTRY_HINTS).optional()
 const withHint = (flags: string[], hint?: string) => [...flags.filter(f => !f.startsWith('industry:')), ...(hint ? [`industry:${hint}`] : [])]
+// A hint is kept when it fits the module: a planned industry priced by hand
+// under "other", or a tile that narrows its own module (hospitals -> institutions)
+const hintFor = (moduleKey: string, hint?: string) => {
+  if (!hint) return undefined
+  if (hint in SECTORS) return SECTORS[hint as SectorKey].module === moduleKey ? hint : undefined
+  return moduleKey === 'other' ? hint : undefined
+}
+// Organisations: who is asking, their title if none of the roles fit, and the organisation
+const orgSchema = {
+  orgRole: z.enum(ORG_ROLES).optional(),
+  orgTitle: z.string().trim().max(60).optional(),
+  organisation: z.string().trim().max(120).optional(),
+}
 const moduleKeySchema = z.string().refine(k => modules[k]?.enabled, 'unknown industry')
 const tokenParams = z.object({ token: z.string().regex(/^[A-Za-z0-9_-]{32}$/) })
 
@@ -95,6 +108,7 @@ const stepSchema = z.discriminatedUnion('step', [
     consent: z.boolean(),
     consentTextId: z.string().max(64).nullable().optional(),
     website: z.string().optional(),
+    ...orgSchema,
   }),
   z.object({ step: z.literal('details'), details: z.record(z.string(), z.unknown()) }),
   z.object({ step: z.literal('extras'), addons: z.record(z.string(), z.number()) }),
@@ -137,6 +151,7 @@ function publicView(req: RequestRecord) {
     moduleKey: req.moduleKey,
     clientType: req.clientType,
     industryHint: industryHint(req.flags),
+    org: req.org ?? null,
     answers: req.answers,
     stepReached: req.stepReached,
     completed: !!req.completedAt,
@@ -203,6 +218,7 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
   // is already on file (quoteAccount.ts). Consent is only ever added here.
   async function saveContact(req: RequestRecord, reached: number, c: {
     firstName: string; whatsappE164: string; email: string | null; consent: boolean; clientType?: ClientType
+    org?: RequestRecord['org']
   }): Promise<RequestRecord> {
     const consent = c.consent ? await store.consentText('en') : null
     const lead = await store.upsertLead({
@@ -215,7 +231,9 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
       source: req.entry.source ?? null,
       utm: req.entry.utm ?? {},
     })
-    const next = await store.updateRequest(req.id, { leadId: lead.id, stepReached: reached, ...(c.clientType ? { clientType: c.clientType } : {}) })
+    const next = await store.updateRequest(req.id, {
+      leadId: lead.id, stepReached: reached, ...(c.clientType ? { clientType: c.clientType } : {}), ...(c.org !== undefined ? { org: c.org } : {}),
+    })
     // Started from a Viewora account: the lead is theirs (once; never moved to another account)
     const userId = await accounts.requestUser(req.id).catch(() => null)
     // Who brought them: the DM link's maker owns a new lead, a partner code credits the partner.
@@ -234,7 +252,10 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
         leadId: lead.id,
         firstName: sanitizeLeadText(c.firstName, 60),
         industry: industryLabel(req.moduleKey, req.flags, req.moduleKey ? modules[req.moduleKey]?.label : undefined),
-        clientType: clientType ? CLIENT_TYPE_LABELS[clientType] ?? clientType : 'Not given',
+        // Organisations: their role and organisation say more to staff than "Manager"
+        clientType: c.org?.role
+          ? [c.org.title ?? ORG_ROLE_LABELS[c.org.role], c.org.name ? `(${c.org.name})` : ''].filter(Boolean).join(' ')
+          : clientType ? CLIENT_TYPE_LABELS[clientType] ?? clientType : 'Not given',
         source: req.entry.source ?? null,
       }).catch(err => fastify.log.error({ err, leadId: lead.id }, 'quote: new-lead alert crashed'))
       opts.onAlert?.(pending)
@@ -259,6 +280,17 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
         quoteValidityDays: table.settings.quoteValidityDays,
       },
       consent,
+      // Tiles that narrow a module to some of its places; "from" is the cheapest of those
+      sectors: Object.entries(SECTORS).filter(([, x]) => modules[x.module]?.enabled).map(([key, x]) => {
+        const m = modules[x.module]
+        const minimum = itemPrice(`min_${m.pricing.sector}`) ?? 0
+        const values = x.values as readonly string[]
+        const opts = m.questions.flatMap(q =>
+          q.id === x.question ? (q.options ?? []).filter(o => values.includes(o.value))
+          : q.showIf?.question === x.question && q.showIf.in.some(v => values.includes(v)) ? (q.options ?? []) : [])
+        const prices = opts.map(o => itemPrice(o.rateKey)).filter((p): p is number => typeof p === 'number').map(p => Math.max(p, minimum))
+        return { key, module: x.module, question: x.question, values, from: prices.length ? Math.min(...prices) : null }
+      }),
       modules: enabled.map(m => {
         // A price shown on a tile is never below the minimum job price the quote will charge
         const minimum = (sector: string) => itemPrice(`min_${sector}`) ?? 0
@@ -372,8 +404,9 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
       device: { ua: String(request.headers['user-agent'] ?? '').slice(0, 200) },
       stepReached: 1,
     }, hashToken(token))
-    const hinted = body.moduleKey === 'other' && body.industryHint
-      ? await store.updateRequest(created.id, { flags: withHint(created.flags, body.industryHint) })
+    const hint = hintFor(body.moduleKey, body.industryHint)
+    const hinted = hint
+      ? await store.updateRequest(created.id, { flags: withHint(created.flags, hint) })
       : created
     return reply.code(201).send({ token, request: publicView(hinted) })
   })
@@ -419,7 +452,7 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
       const next = await store.updateRequest(req.id, {
         moduleKey: module.key, moduleVersion: module.version, stepReached: reached,
         ...(body.clientType ? { clientType: body.clientType } : {}),
-        flags: withHint(req.flags, module.key === 'other' ? body.industryHint : undefined),
+        flags: withHint(req.flags, hintFor(module.key, body.industryHint)),
         // A different industry asks different questions, so its old details go
         ...(changed ? { answers: { ...req.answers, details: {}, addons: {} } } : {}),
       })
@@ -432,8 +465,17 @@ export default async function quoteRoutes(fastify: FastifyInstance, opts: {
       if (!phone.ok) {
         return reply.code(400).send({ code: 'VALIDATION_ERROR', fields: [{ field: 'whatsapp', message: phone.reason }] })
       }
+      // A role sets the client type the questions key on; a typed title only goes with "Something else"
+      const org = body.orgRole || body.organisation
+        ? {
+            name: body.organisation ? sanitizeLeadText(body.organisation, 120) || null : null,
+            role: body.orgRole ?? null,
+            title: body.orgRole === 'other' && body.orgTitle ? sanitizeLeadText(body.orgTitle, 60) || null : null,
+          }
+        : null
       let next = await saveContact(req, reached, {
-        firstName: body.firstName, whatsappE164: phone.e164, email: body.email || null, consent: body.consent, clientType: body.clientType,
+        firstName: body.firstName, whatsappE164: phone.e164, email: body.email || null, consent: body.consent,
+        clientType: body.orgRole ? ROLE_CLIENT_TYPE[body.orgRole] : body.clientType, org,
       })
       // Second bot check after the honeypot. A person needs more than a few seconds to pick
       // an industry and type a name and number. The lead is still saved (no answer is ever

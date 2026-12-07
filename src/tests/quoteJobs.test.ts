@@ -477,3 +477,115 @@ test('invoicing: the eTIMS hook marks invoices it cannot issue yet', async () =>
   }), 'failed')
   assert.equal(d.invoices[0].error, 'KRA down')
 })
+
+// ── Phase C: organisations ─────────────────────────────────────────────────
+
+test('organisations: the split tiles, their prices from the rate table, and places of worship', async () => {
+  const t = await setup()
+  const config = (await t.pub('GET', '/quote/config')).json()
+  const sectors = Object.fromEntries(config.sectors.map((s: any) => [s.key, s]))
+  assert.deepEqual(Object.keys(sectors), ['healthcare', 'schools', 'offices', 'worship'])
+  assert.equal(sectors.healthcare.module, 'institutions')
+  assert.deepEqual(sectors.schools.values, ['school'])
+  // "From" is the cheapest place in that tile, never below the minimum job price
+  const inst = config.modules.find((m: any) => m.key === 'institutions')
+  const priced = (vals: string[]) => inst.questions.flatMap((q: any) =>
+    q.id === 'kind' ? q.options.filter((o: any) => vals.includes(o.value)) : q.showIf && vals.some(v => q.showIf.in.includes(v)) ? q.options : [])
+    .map((o: any) => o.price).filter((p: any) => typeof p === 'number')
+  assert.equal(sectors.healthcare.from, Math.min(...priced(sectors.healthcare.values)))
+  assert.equal(sectors.worship.from, null, 'no rate yet: "priced for you"')
+
+  // A tile's tag is kept only on its own module
+  const start = async (moduleKey: string, industryHint: string) => {
+    const res = await t.pub('POST', '/quote/requests', { moduleKey, industryHint })
+    assert.equal(res.statusCode, 201, res.body)
+    return t.store.dump().requests.at(-1)!.flags
+  }
+  assert.deepEqual(await start('institutions', 'healthcare'), ['industry:healthcare'])
+  assert.deepEqual(await start('homes', 'healthcare'), [])
+  assert.equal((await t.pub('POST', '/quote/requests', { moduleKey: 'institutions', industryHint: 'spaceships' })).statusCode, 400)
+
+  // A place of worship has no rate yet: staff price it by hand
+  const res = await t.pub('POST', '/quote/requests', { moduleKey: 'institutions', industryHint: 'worship' })
+  const token = res.json().token
+  const patch = (payload: object) => t.pub('PATCH', `/quote/requests/${token}`, payload)
+  await patch({ step: 'contact', orgRole: 'leadership', organisation: 'St Andrew\'s Church', firstName: 'Musa', whatsapp: '0712 345 601', email: '', consent: true, consentTextId: 'c1' })
+  await patch({ step: 'details', details: { kind: 'worship' } })
+  await patch({ step: 'extras', addons: {} })
+  const done = (await patch({ step: 'where', location: { town: 'Nyeri' }, timing: 'this_month' })).json()
+  assert.equal(done.result.mode, 'custom')
+})
+
+test('organisations: role and organisation are kept, shown to the client, and editable by staff', async () => {
+  const t = await setup()
+  const res = await t.pub('POST', '/quote/requests', { moduleKey: 'institutions', industryHint: 'healthcare' })
+  const token = res.json().token
+  const patch = (payload: object) => t.pub('PATCH', `/quote/requests/${token}`, payload)
+  // A typed title only goes with "Something else"
+  const contact = await patch({ step: 'contact', orgRole: 'procurement', orgTitle: 'ignored', organisation: '  Mama Lucy Hospital ', firstName: 'Wanjiru', whatsapp: '0712 345 602', email: '', consent: true, consentTextId: 'c1' })
+  assert.equal(contact.statusCode, 200, contact.body)
+  assert.deepEqual(contact.json().request.org, { name: 'Mama Lucy Hospital', role: 'procurement', title: null })
+  const req = t.store.dump().requests.at(-1)!
+  assert.equal(req.clientType, 'manager', 'the role sets the client type the questions key on')
+  assert.equal((await patch({ step: 'contact', orgRole: 'chief', firstName: 'W', whatsapp: '0712 345 602', consent: true })).statusCode, 400)
+
+  await patch({ step: 'details', details: { kind: 'hospital', beds: '50' } })
+  await patch({ step: 'extras', addons: {} })
+  // A second property under the same tile is named by the place itself
+  await patch({ step: 'items', items: [{ moduleKey: 'institutions', details: { kind: 'clinic' }, addons: {} }] })
+  await patch({ step: 'where', location: { town: 'Kilimani, Nairobi' }, itemLocations: [null], timing: 'this_month' })
+  const quote = t.store.dump().quotes.at(-1)!
+  assert.deepEqual(quote.items!.map(i => i.title), ['Hospital, Kilimani, Nairobi', 'Clinic or dental practice, Kilimani, Nairobi'])
+
+  // The lead list and page show it; search finds the organisation
+  const list = (await t.call('GET', '/admin/quote/leads?q=lucy', SALES)).json()
+  assert.equal(list.total, 1)
+  assert.deepEqual([list.rows[0].organisation, list.rows[0].contactRole, list.rows[0].industry], ['Mama Lucy Hospital', 'procurement', 'healthcare'])
+  const detail = (await t.call('GET', `/admin/quote/leads/${req.leadId}`, SALES)).json()
+  assert.equal(detail.requests[0].contactRole, 'procurement')
+
+  // The client page and PDF are prepared for the organisation, attention the person
+  await t.call('POST', `/admin/quote/quotes/${quote.id}/send`, SALES, { channel: 'link' })
+  const view = (await t.pub('GET', `/quote/view/${t.lastToken()}`)).json()
+  assert.equal(view.quote.organisation, 'Mama Lucy Hospital')
+  assert.deepEqual(view.quote.attention, { name: 'Wanjiru', role: 'procurement', title: null })
+  assert.equal(view.quote.payBy, 'online')
+  const pdf = await t.pub('GET', `/quote/view/${t.lastToken()}/pdf`)
+  assert.equal(pdf.statusCode, 200)
+  assert.equal(pdf.headers['content-type'], 'application/pdf')
+
+  // Staff correct it: viewers may not; a title only with "Something else"
+  const url = `/admin/quote/requests/${req.id}/organisation`
+  assert.equal((await t.call('PATCH', url, VIEWER, { name: 'X', role: null, title: null })).statusCode, 403)
+  const fixed = await t.call('PATCH', url, SALES, { name: 'Mama Lucy Kibaki Hospital', role: 'other', title: 'Head of Nursing' })
+  assert.equal(fixed.statusCode, 200, fixed.body)
+  assert.deepEqual(fixed.json().org, { name: 'Mama Lucy Kibaki Hospital', role: 'other', title: 'Head of Nursing' })
+  assert.ok(t.store.dump().audit.some(a => a.action === 'organisation_changed' && a.entityId === req.leadId))
+  const again = (await t.pub('GET', `/quote/view/${t.lastToken()}`)).json()
+  assert.deepEqual(again.quote.attention, { name: 'Wanjiru', role: 'other', title: 'Head of Nursing' })
+  assert.equal((await t.call('PATCH', url, SALES, { name: null, role: null, title: null })).json().org, null)
+  assert.equal((await t.call('PATCH', `/admin/quote/requests/00000000-0000-4000-8000-0000000000ff/organisation`, SALES, { name: 'X', role: null, title: null })).statusCode, 404)
+})
+
+test('organisations: staff can switch a client to LPO or bank transfer, and back', async () => {
+  const t = await setup()
+  const { quote, token } = await t.quoted({ email: 'facilities@example.com' })
+  const url = `/admin/quote/requests/${quote.requestId}/pay-by-lpo`
+  assert.equal((await t.call('PUT', url, VIEWER, { on: true })).statusCode, 403)
+  assert.equal((await t.call('PUT', url, SALES, { on: true })).statusCode, 200)
+
+  const page = (await t.pub('GET', `/quote/view/${token}`)).json()
+  assert.equal(page.quote.payBy, 'lpo')
+  assert.equal(page.pay.blocker, 'pay_by_lpo')
+  const pay = await t.pub('POST', `/quote/view/${token}/pay`, { tier: 'standard' })
+  assert.equal(pay.statusCode, 409)
+  assert.equal(pay.json().code, 'PAY_BY_LPO')
+  assert.equal(t.paystack.transactions.size, 0, 'no checkout was opened')
+  assert.ok(t.store.dump().audit.some(a => a.action === 'pay_by_lpo_on'))
+
+  // Twice is harmless; off again restores the online deposit
+  assert.equal((await t.call('PUT', url, SALES, { on: true })).statusCode, 200)
+  assert.equal(t.store.dump().requests.find(r => r.id === quote.requestId)!.flags.filter(f => f === 'pay:lpo').length, 1)
+  await t.call('PUT', url, SALES, { on: false })
+  assert.equal((await t.pub('GET', `/quote/view/${token}`)).json().pay.blocker, null)
+})

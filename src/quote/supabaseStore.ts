@@ -32,6 +32,10 @@ function toRecord(row: any): RequestRecord {
     startedAt: row.started_at,
     lastSavedAt: row.last_saved_at,
     completedAt: row.completed_at,
+    // Columns from migration 013; absent before it runs
+    org: row.organisation || row.contact_role
+      ? { name: row.organisation ?? null, role: row.contact_role ?? null, title: row.contact_title ?? null }
+      : null,
   }
 }
 
@@ -114,6 +118,11 @@ export function supabaseStore(db: SupabaseClient): QuoteStore {
       if (patch.stepReached !== undefined) row.step_reached = patch.stepReached
       if (patch.flags !== undefined) row.flags = patch.flags
       if (patch.completedAt !== undefined) row.completed_at = patch.completedAt
+      if (patch.org !== undefined) {
+        row.organisation = patch.org?.name ?? null
+        row.contact_role = patch.org?.role ?? null
+        row.contact_title = patch.org?.title ?? null
+      }
       if (patch.answers !== undefined || patch.entry !== undefined) {
         row.answers = {
           answers: patch.answers ?? current!.answers?.answers,

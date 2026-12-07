@@ -6,6 +6,7 @@
 // location. A property without a location is at the same place as the one
 // before it.
 
+import { SECTORS } from './industries.js'
 import type { BasketEntry } from './engine/basket.js'
 import type { Answers, ClientType, LocationAnswer } from './engine/types.js'
 import { modules } from './modules/index.js'
@@ -59,7 +60,10 @@ export function basketTitles(entries: Array<BasketEntry & { moduleKey: string }>
     const firstChoice = e.module.questions.find(q => q.type === 'choice' && e.answers.details[q.id] !== undefined)
     const picked = firstChoice?.options?.find(o => o.value === String(e.answers.details[firstChoice.id]))?.label
     const where = e.answers.location?.town?.trim()
-    const title = [e.module.label + (picked ? `: ${picked}` : ''), where].filter(Boolean).join(', ')
+    // A module split into tiles (hospitals, schools, offices, worship) is named by the place itself
+    const split = Object.values(SECTORS).some(x => x.module === e.moduleKey)
+    const name = split && picked ? picked : e.module.label + (picked ? `: ${picked}` : '')
+    const title = [name, where].filter(Boolean).join(', ')
     return { item: i + 1, title: title.slice(0, 120) }
   })
 }
