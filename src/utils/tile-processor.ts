@@ -21,6 +21,10 @@ import {
   QUALITY_MEDIUM_SHARPEN,
   seamSafeSharpenedTile,
 } from './panoramaTileEnhance.js'
+import {
+  releasePanoramaQuality,
+  writePanoramaQualityStatus,
+} from './panoramaQualityJob.js'
 
 const MEDIUM_MAX_WIDTH = 4096
 const MEDIUM_MAX_HEIGHT = 2048
@@ -79,7 +83,12 @@ export async function processTileScene(
   // variant: set when re-tiling an existing scene (AI photo edit / revert). Tiles are cached
   // as immutable, so a new version must live at new URLs or viewers keep the old image.
   job: { sceneId: string; rawImageUrl: string; spaceId: string; variant?: string; qualityLook?: PanoramaQualityLook },
-  redis?: { del: (key: string) => Promise<any> } | null,
+  redis?: {
+    get: (key: string) => Promise<string | null>
+    setEx: (key: string, seconds: number, value: string) => Promise<any>
+    expire: (key: string, seconds: number) => Promise<any>
+    del: (key: string) => Promise<any>
+  } | null,
 ) {
   const { sceneId, rawImageUrl, spaceId, variant, qualityLook } = job
   const sceneKey = `spaces/${spaceId}/scenes/${sceneId}${variant ? `/v/${variant}` : ''}`
@@ -89,6 +98,17 @@ export async function processTileScene(
   const mediumPath    = path.join(tempDir, 'input.medium.tif')
   const thumbPath     = path.join(tempDir, 'thumbnail.jpg')
   const thumbSourcePath = path.join(tempDir, 'thumbnail.source.tif')
+
+  const reportQuality = async (
+    stage: 'analysing' | 'enhancing' | 'preview' | 'uploading' | 'ready',
+    progress: number,
+    extra: Record<string, unknown> = {},
+  ) => {
+    if (!qualityLook || !variant || !redis) return
+    await writePanoramaQualityStatus(redis, sceneId, variant, {
+      look: qualityLook, stage, progress, ...extra,
+    } as any).catch(() => {})
+  }
 
   const bucket  = process.env.R2_BUCKET_NAME!
   // Ensure we use the custom domain for public URLs
@@ -150,6 +170,7 @@ export async function processTileScene(
       processed = processed.modulate({ saturation: 1.04 })
     }
     await processed.tiff(LOSSLESS).toFile(processedPath)
+    await reportQuality('enhancing', 22, { message: 'Balancing light and colour…' })
     console.log(`[TILE] >>> STEP 5: Processed image ready`);
 
     // 3c. Thumbnail 2048×1024 — used as PSV baseUrl (visible during tile loading)
@@ -187,19 +208,27 @@ export async function processTileScene(
       CacheControl: 'public, max-age=86400',
     }))
 
-    // Mark scene ready immediately with thumbnail so editor isn't blocked
     const thumbUrl = `${cdnBase}/${thumbKey}`
-    mustWrite(await supabase.from('scenes').update({
-      status: 'ready',
-      thumbnail_url: thumbUrl,
-      ...(capturedAt ? { captured_at: capturedAt.toISOString() } : {}),
-    }).eq('id', sceneId), 'mark scene ready (thumbnail)')
+    if (qualityLook) {
+      // Preview is review-only. Do not mix it with the live scene's old tiles;
+      // the scene row switches once, after every new tile is safely uploaded.
+      await reportQuality('preview', 35, {
+        previewUrl: thumbUrl,
+        message: 'Preview ready. Building full-resolution tiles…',
+      })
+    } else {
+      // New uploads can become visible as soon as their thumbnail exists.
+      mustWrite(await supabase.from('scenes').update({
+        status: 'ready',
+        thumbnail_url: thumbUrl,
+        ...(capturedAt ? { captured_at: capturedAt.toISOString() } : {}),
+      }).eq('id', sceneId), 'mark scene ready (thumbnail)')
 
-    // Auto-set tour cover image and 360 flag if missing
-    await supabase.from('properties')
-      .update({ cover_image_url: thumbUrl, has_360: true })
-      .eq('id', spaceId)
-      .or('cover_image_url.is.null,cover_image_url.eq.""')
+      await supabase.from('properties')
+        .update({ cover_image_url: thumbUrl, has_360: true })
+        .eq('id', spaceId)
+        .or('cover_image_url.is.null,cover_image_url.eq.""')
+    }
 
     console.log(`[TILE] Thumbnail ready for scene ${sceneId}`)
 
@@ -215,6 +244,7 @@ export async function processTileScene(
     const MIN_WIDTH = 200
     if (imgW < MIN_WIDTH) {
       console.warn(`[TILE] Scene ${sceneId} rejected: source image is ${imgW}×${imgH}px (minimum width ${MIN_WIDTH}px for a usable 360° panorama)`)
+      if (qualityLook) throw new Error(`Source panorama is only ${imgW}px wide; at least ${MIN_WIDTH}px is required.`)
       const storageKey = new URL(rawImageUrl).pathname.replace(/^\//, '')
       await Promise.all([
         supabase.from('scenes').update({ status: 'failed' }).eq('id', sceneId),
@@ -227,6 +257,7 @@ export async function processTileScene(
 
     if (imgW > MAX_WIDTH || imgH > MAX_HEIGHT) {
       console.warn(`[TILE] Scene ${sceneId} rejected: image ${imgW}×${imgH}px exceeds max ${MAX_WIDTH}×${MAX_HEIGHT}px`)
+      if (qualityLook) throw new Error(`Source panorama ${imgW}×${imgH}px exceeds the supported ${MAX_WIDTH}×${MAX_HEIGHT}px size.`)
       const storageKey = new URL(rawImageUrl).pathname.replace(/^\//, '')
       await Promise.all([
         supabase.from('scenes').update({ status: 'failed' }).eq('id', sceneId),
@@ -287,6 +318,9 @@ export async function processTileScene(
     console.log(`[TILE] Uploading ${tileJobs.length} tiles (${cols}×${rows} grid, ${tileW}×${tileH}px each) for scene ${sceneId}`)
     for (let i = 0; i < tileJobs.length; i += BATCH) {
       await Promise.all(tileJobs.slice(i, i + BATCH).map(fn => fn()))
+      await reportQuality('uploading', 35 + 35 * Math.min(tileJobs.length, i + BATCH) / tileJobs.length, {
+        message: 'Uploading crisp full-resolution tiles…',
+      })
     }
 
     // 5b. Generate medium-resolution tile set (≤4096×2048) for lite/mobile viewers.
@@ -347,6 +381,9 @@ export async function processTileScene(
     console.log(`[TILE] Uploading ${mediumJobs.length} medium tiles (${mCols}×${mRows}) for scene ${sceneId}`)
     for (let i = 0; i < mediumJobs.length; i += BATCH) {
       await Promise.all(mediumJobs.slice(i, i + BATCH).map(fn => fn()))
+      await reportQuality('uploading', 70 + 24 * Math.min(mediumJobs.length, i + BATCH) / mediumJobs.length, {
+        message: 'Preparing the fast mobile version…',
+      })
     }
 
     const tileBase = `${cdnBase}/${sceneKey}/tiles`
@@ -372,10 +409,10 @@ export async function processTileScene(
           const r2Key   = `${sceneKey}/tiles_medium_ktx2/${col}_${row}.ktx2`
 
           ktx2Jobs.push(async () => {
-            await mediumImage.clone()
-              .extract({ left, top, width: w, height: h })
-              .png()
-              .toFile(tmpPng)
+            const tile = qualityLook
+              ? await seamSafeSharpenedTile(mediumPath, mW, mH, { left, top, width: w, height: h }, QUALITY_MEDIUM_SHARPEN)
+              : mediumImage.clone().extract({ left, top, width: w, height: h })
+            await tile.png().toFile(tmpPng)
             await execFileAsync('basisu', [
               '-ktx2', '-uastc', '-uastc_level', '2',
               '-file', tmpPng, '-output_file', tmpKtx2,
@@ -412,6 +449,10 @@ export async function processTileScene(
     const [sceneWrite, mediaWrite] = await Promise.all([
       // Update the scene itself
       supabase.from('scenes').update({
+        ...(qualityLook ? {
+          thumbnail_url: thumbUrl,
+          ...(capturedAt ? { captured_at: capturedAt.toISOString() } : {}),
+        } : {}),
         tile_manifest_url:              tileBase,
         width:                          imgW,
         height:                         imgH,
@@ -435,6 +476,13 @@ export async function processTileScene(
     ])
     mustWrite(sceneWrite, 'save tile manifest')
     mustWrite(mediaWrite, 'mark media complete')
+
+    if (qualityLook) {
+      await supabase.from('properties')
+        .update({ cover_image_url: thumbUrl, has_360: true })
+        .eq('id', spaceId)
+        .or('cover_image_url.is.null,cover_image_url.eq.""')
+    }
     
     // Invalidate the public cache so the viewer switches to tiled mode immediately
     if (redis) {
@@ -446,18 +494,25 @@ export async function processTileScene(
         ])
       }
     }
+    await reportQuality('ready', 100, { message: 'Enhanced panorama is ready.' })
+    if (qualityLook && variant && redis) await releasePanoramaQuality(redis, sceneId, variant).catch(() => {})
     console.log(`[TILE] All tiles ready for scene ${sceneId} (${cols}×${rows})`)
 
   } catch (err: any) {
     console.error(`[TILE] !!! CRITICAL ERROR on scene ${sceneId}: ${err.message}`);
     console.error(`[TILE] STACK: ${err.stack}`);
-    const storageKey = new URL(rawImageUrl).pathname.replace(/^\//, '')
-    await Promise.all([
-      supabase.from('scenes').update({ status: 'failed' }).eq('id', sceneId),
-      storageKey
-        ? supabase.from('property_media').update({ processing_status: 'failed' }).eq('storage_key', storageKey)
-        : Promise.resolve(),
-    ])
+    // An optional quality finish is staged under immutable variant URLs. If it
+    // fails, leave the existing live scene and upload record untouched so the
+    // tour never disappears or mixes old/new assets.
+    if (!qualityLook) {
+      const storageKey = new URL(rawImageUrl).pathname.replace(/^\//, '')
+      await Promise.all([
+        supabase.from('scenes').update({ status: 'failed' }).eq('id', sceneId),
+        storageKey
+          ? supabase.from('property_media').update({ processing_status: 'failed' }).eq('storage_key', storageKey)
+          : Promise.resolve(),
+      ])
+    }
     throw err
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true })

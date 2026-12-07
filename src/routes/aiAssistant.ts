@@ -15,6 +15,14 @@ import {
   PANORAMA_QUALITY_VERSION,
   type PanoramaQualityLook,
 } from '../utils/panoramaQuality.js'
+import {
+  claimPanoramaQuality,
+  panoramaQualityActiveKey,
+  panoramaQualityStatusKey,
+  readPanoramaQualityStatus,
+  releasePanoramaQuality,
+  writePanoramaQualityStatus,
+} from '../utils/panoramaQualityJob.js'
 
 // AI assistant: the owner types what they want — for the whole tour, the scene
 // they're looking at, or an area they drew on the photo — and gets back a list
@@ -47,6 +55,11 @@ const imageEditBodySchema = z.object({
 })
 const qualityBodySchema = z.object({
   look: z.enum(PANORAMA_QUALITY_LOOKS as [PanoramaQualityLook, ...PanoramaQualityLook[]]),
+})
+const qualityVariantSchema = z.string().max(120).regex(/^quality-v\d+-(balanced|bright|original)-[0-9a-f-]{36}$/)
+const qualityStatusParamsSchema = z.object({ sceneId: z.string().uuid(), variant: qualityVariantSchema })
+const qualityBatchStatusSchema = z.object({
+  jobs: z.array(z.object({ sceneId: z.string().uuid(), variant: qualityVariantSchema })).min(1).max(MAX_QUALITY_SCENES),
 })
 
 const spaceParamsSchema = z.object({ spaceId: z.string().uuid() })
@@ -123,11 +136,54 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
   async function ownedScene(sceneId: string, userId: string) {
     const { data } = await fastify.supabase
       .from('scenes')
-      .select('id, space_id, name, raw_image_url, original_raw_image_url, status, properties!inner(user_id, property_type)')
+      .select('id, space_id, name, raw_image_url, original_raw_image_url, thumbnail_url, status, properties!inner(user_id, property_type)')
       .eq('id', sceneId)
       .eq('properties.user_id', userId)
       .single()
     return data as any
+  }
+
+  async function queueQualityScene(scene: any, userId: string, look: PanoramaQualityLook) {
+    if (!fastify.uploadQueue || !fastify.redis) throw new Error('quality_unavailable')
+    const redis = fastify.redis
+    const variant = `quality-v${PANORAMA_QUALITY_VERSION}-${look}-${randomUUID()}`
+    if (!await claimPanoramaQuality(redis, scene.id, variant)) {
+      const activeVariant = await redis.get(panoramaQualityActiveKey(scene.id))
+      if (activeVariant) {
+        const active = await readPanoramaQualityStatus(redis, scene.id, activeVariant)
+        if (active) return { sceneId: scene.id, variant: activeVariant, look: active.look, alreadyRunning: true }
+      }
+      throw new Error('quality_busy')
+    }
+
+    try {
+      await writePanoramaQualityStatus(redis, scene.id, variant, {
+        look,
+        stage: 'queued',
+        progress: 0,
+        beforeUrl: scene.thumbnail_url ?? null,
+        message: 'Enhancement queued…',
+      })
+      await fastify.uploadQueue.add('tile-scene', {
+        sceneId: scene.id,
+        rawImageUrl: scene.raw_image_url,
+        spaceId: scene.space_id,
+        userId,
+        variant,
+        qualityLook: look,
+      }, {
+        jobId: `panorama-quality-${scene.id}-${variant}`,
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 5000 },
+      })
+    } catch (err) {
+      await Promise.all([
+        releasePanoramaQuality(redis, scene.id, variant),
+        redis.del(panoramaQualityStatusKey(scene.id, variant)),
+      ]).catch(() => {})
+      throw err
+    }
+    return { sceneId: scene.id, variant, look, alreadyRunning: false }
   }
 
   // Monthly allowance + what's used, for the editor's usage meter
@@ -151,18 +207,29 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
     const scene = await ownedScene(params.sceneId, userId)
     if (!scene) return reply.code(404).send({ statusMessage: 'Scene not found' })
     if (!scene.raw_image_url || scene.status !== 'ready') return reply.code(400).send({ statusMessage: 'This scene is still processing. Try again when it is ready.' })
-    if (!fastify.uploadQueue) return reply.code(503).send({ statusMessage: 'Photo finishing is unavailable right now.' })
+    if (!fastify.uploadQueue || !fastify.redis) return reply.code(503).send({ statusMessage: 'Photo finishing is unavailable right now.' })
 
-    const variant = `quality-v${PANORAMA_QUALITY_VERSION}-${body.look}-${randomUUID()}`
-    await fastify.uploadQueue.add('tile-scene', {
-      sceneId: scene.id,
-      rawImageUrl: scene.raw_image_url,
-      spaceId: scene.space_id,
-      userId,
-      variant,
-      qualityLook: body.look,
-    }, { attempts: 3, backoff: { type: 'exponential', delay: 5000 } })
-    return reply.code(202).send({ variant, look: body.look })
+    try {
+      return reply.code(202).send(await queueQualityScene(scene, userId, body.look))
+    } catch (err: any) {
+      if (err?.message === 'quality_busy') return reply.code(409).send({ statusMessage: 'This scene already has an enhancement in progress. Try again shortly.' })
+      fastify.log.error({ err, sceneId: scene.id }, 'Could not queue panorama enhancement')
+      return reply.code(503).send({ statusMessage: 'Could not start the enhancement. Your panorama was not changed.' })
+    }
+  })
+
+  fastify.get('/scenes/:sceneId/ai/quality/:variant', {
+    preHandler: [fastify.authenticate],
+    config: { rateLimit: { max: 120, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const params = parseWithSchema(reply, qualityStatusParamsSchema, (req as any).params)
+    if (!params) return
+    const scene = await ownedScene(params.sceneId, (req.user as any).sub)
+    if (!scene) return reply.code(404).send({ statusMessage: 'Scene not found.' })
+    if (!fastify.redis) return reply.code(503).send({ statusMessage: 'Enhancement status is unavailable right now.' })
+    const status = await readPanoramaQualityStatus(fastify.redis, params.sceneId, params.variant)
+    if (!status) return reply.code(404).send({ statusMessage: 'Enhancement status expired or was not found.' })
+    return reply.send(status)
   })
 
   fastify.post('/spaces/:spaceId/ai/quality', {
@@ -179,11 +246,11 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
     if (!quota.canWrite) return reply.code(403).send({ statusMessage: 'Your plan does not allow changes right now. Please renew to continue.' })
     const { data: space } = await fastify.supabase.from('properties').select('id').eq('id', params.spaceId).eq('user_id', userId).maybeSingle()
     if (!space) return reply.code(404).send({ statusMessage: 'Space not found.' })
-    if (!fastify.uploadQueue) return reply.code(503).send({ statusMessage: 'Photo finishing is unavailable right now.' })
+    if (!fastify.uploadQueue || !fastify.redis) return reply.code(503).send({ statusMessage: 'Photo finishing is unavailable right now.' })
 
     const { data: scenes, error: scenesError } = await fastify.supabase
       .from('scenes')
-      .select('id, raw_image_url')
+      .select('id, space_id, raw_image_url, thumbnail_url')
       .eq('space_id', params.spaceId)
       .eq('status', 'ready')
       .not('raw_image_url', 'is', null)
@@ -195,18 +262,36 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
       return reply.code(400).send({ statusMessage: `A whole-tour finish supports up to ${MAX_QUALITY_SCENES} scenes at once. Finish smaller groups scene by scene.` })
     }
 
-    await Promise.all(scenes.map(scene => {
-      const variant = `quality-v${PANORAMA_QUALITY_VERSION}-${body.look}-${randomUUID()}`
-      return fastify.uploadQueue!.add('tile-scene', {
-        sceneId: scene.id,
-        rawImageUrl: scene.raw_image_url,
-        spaceId: params.spaceId,
-        userId,
-        variant,
-        qualityLook: body.look,
-      }, { attempts: 3, backoff: { type: 'exponential', delay: 5000 } })
-    }))
-    return reply.code(202).send({ queued: scenes.length, look: body.look })
+    const queued = await Promise.allSettled(scenes.map(scene => queueQualityScene(scene, userId, body.look)))
+    const jobs = queued.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+    const failedToQueue = queued.length - jobs.length
+    if (!jobs.length) return reply.code(503).send({ statusMessage: 'Could not start the tour enhancement. No panoramas were changed.' })
+    return reply.code(202).send({
+      queued: jobs.filter(job => !job.alreadyRunning).length,
+      skipped: jobs.filter(job => job.alreadyRunning).length,
+      failedToQueue,
+      jobs,
+      look: body.look,
+    })
+  })
+
+  fastify.post('/spaces/:spaceId/ai/quality/status', {
+    preHandler: [fastify.authenticate],
+    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const userId = (req.user as any).sub
+    const params = parseWithSchema(reply, spaceParamsSchema, (req as any).params)
+    if (!params) return
+    const body = parseWithSchema(reply, qualityBatchStatusSchema, req.body)
+    if (!body) return
+    const { data: space } = await fastify.supabase.from('properties').select('id').eq('id', params.spaceId).eq('user_id', userId).maybeSingle()
+    if (!space) return reply.code(404).send({ statusMessage: 'Space not found.' })
+    if (!fastify.redis) return reply.code(503).send({ statusMessage: 'Enhancement status is unavailable right now.' })
+    const { data: ownedScenes } = await fastify.supabase.from('scenes').select('id').eq('space_id', params.spaceId).in('id', body.jobs.map(job => job.sceneId))
+    const owned = new Set((ownedScenes ?? []).map(scene => scene.id))
+    if (owned.size !== new Set(body.jobs.map(job => job.sceneId)).size) return reply.code(400).send({ statusMessage: 'One or more scenes do not belong to this tour.' })
+    const statuses = await Promise.all(body.jobs.map(job => readPanoramaQualityStatus(fastify.redis!, job.sceneId, job.variant)))
+    return reply.send({ statuses: statuses.filter(Boolean) })
   })
 
   fastify.post('/spaces/:spaceId/ai/assistant', {

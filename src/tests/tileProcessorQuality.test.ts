@@ -37,11 +37,19 @@ test('enhanced tiles are cut from a lossless intermediate, sized right, and carr
   const uploads = new Map<string, { body: Buffer; type: string }>()
   const s3: any = { send: async (cmd: any) => { uploads.set(cmd.input.Key, { body: cmd.input.Body, type: cmd.input.ContentType }) } }
   const writes: any[] = []
+  const statusWrites: any[] = []
+  const redisValues = new Map<string, string>([['panorama-quality:active:scene-q', 'quality-test']])
+  const redis: any = {
+    async get(key: string) { return redisValues.get(key) ?? null },
+    async setEx(key: string, _seconds: number, value: string) { redisValues.set(key, value); statusWrites.push(JSON.parse(value)); return 'OK' },
+    async expire() { return 1 },
+    async del(key: string) { return redisValues.delete(key) ? 1 : 0 },
+  }
   try {
     await processTileScene(s3, fakeSupabase(writes), {
       sceneId: 'scene-q', spaceId: 'space-q', rawImageUrl: 'https://media.viewora.software/raw/pano.jpg',
       variant: 'quality-test', qualityLook: 'balanced',
-    })
+    }, redis)
   } finally {
     globalThis.fetch = realFetch
   }
@@ -70,4 +78,25 @@ test('enhanced tiles are cut from a lossless intermediate, sized right, and carr
     [manifest.width, manifest.height, manifest.tile_cols, manifest.tile_rows, manifest.tile_medium_cols, manifest.tile_medium_rows],
     [5120, 2560, 8, 4, 8, 4],
   )
+  const thumbnailWrites = writes.filter(w => w.thumbnail_url)
+  assert.equal(thumbnailWrites.length, 1, 'quality thumbnail must switch only once')
+  assert.equal(thumbnailWrites[0].tiles_ready, true, 'thumbnail and complete tile manifests must switch atomically')
+  assert.ok(statusWrites.some(status => status.stage === 'preview' && status.previewUrl?.endsWith('/thumbnail.jpg')))
+  assert.equal(statusWrites.at(-1)?.stage, 'ready')
+  assert.equal(redisValues.has('panorama-quality:active:scene-q'), false, 'ready job releases its duplicate guard')
+})
+
+test('a failed optional finish leaves the live scene and media status unchanged', async () => {
+  const realFetch = globalThis.fetch
+  globalThis.fetch = (async () => { throw new Error('temporary download failure') }) as any
+  const writes: any[] = []
+  try {
+    await assert.rejects(() => processTileScene({ send: async () => {} } as any, fakeSupabase(writes), {
+      sceneId: 'scene-safe', spaceId: 'space-safe', rawImageUrl: 'https://media.viewora.software/raw/pano.jpg',
+      variant: 'quality-safe', qualityLook: 'balanced',
+    }))
+  } finally {
+    globalThis.fetch = realFetch
+  }
+  assert.deepEqual(writes, [])
 })

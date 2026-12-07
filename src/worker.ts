@@ -24,6 +24,11 @@ import { expireStaleSubscriptions } from './utils/subscription-expiry.js'
 import { initSentry } from './utils/sentry.js'
 import { analyseMapScene } from './utils/mapIntelligence.js'
 import { PURGE_SCENE_JOB, purgeDeletedScene, type PurgeSceneData } from './utils/sceneTrash.js'
+import {
+  readPanoramaQualityStatus,
+  releasePanoramaQuality,
+  writePanoramaQualityStatus,
+} from './utils/panoramaQualityJob.js'
 
 dotenv.config()
 void initSentry()
@@ -102,7 +107,34 @@ async function processUploadJob(job: any) {
   // Route tile-scene jobs to the tile processor
   if (job.name === 'tile-scene') {
     const { sceneId, rawImageUrl, spaceId, variant, qualityLook } = job.data
-    await processTileScene(fastify.s3, fastify.supabase, { sceneId, rawImageUrl, spaceId, variant, qualityLook }, redis)
+    if (!qualityLook || !variant) {
+      await processTileScene(fastify.s3, fastify.supabase, { sceneId, rawImageUrl, spaceId, variant, qualityLook }, redis)
+      return
+    }
+
+    const current = await readPanoramaQualityStatus(redis, sceneId, variant)
+    await writePanoramaQualityStatus(redis, sceneId, variant, {
+      look: qualityLook,
+      stage: 'analysing',
+      progress: Math.max(5, current?.progress ?? 0),
+      message: 'Checking exposure and panorama detail…',
+    })
+    try {
+      await processTileScene(fastify.s3, fastify.supabase, { sceneId, rawImageUrl, spaceId, variant, qualityLook }, redis)
+    } catch (err: any) {
+      const finalAttempt = job.attemptsMade + 1 >= (job.opts?.attempts ?? 1)
+      const latest = await readPanoramaQualityStatus(redis, sceneId, variant)
+      await writePanoramaQualityStatus(redis, sceneId, variant, {
+        look: qualityLook,
+        stage: finalAttempt ? 'failed' : 'queued',
+        progress: latest?.progress ?? 0,
+        message: finalAttempt
+          ? 'Enhancement failed. Your original panorama is still live; try again.'
+          : 'A processing step failed. Retrying automatically…',
+      }).catch(() => {})
+      if (finalAttempt) await releasePanoramaQuality(redis, sceneId, variant).catch(() => {})
+      throw err
+    }
     return
   }
 
