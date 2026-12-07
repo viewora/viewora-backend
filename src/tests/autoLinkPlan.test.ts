@@ -52,6 +52,7 @@ test('capture order still gives a full walk-through when nothing matches', () =>
     assert.ok(out.some(s => s.fromSceneId === scenes[i].id && s.toSceneId === scenes[i + 1].id))
     assert.ok(out.some(s => s.fromSceneId === scenes[i + 1].id && s.toSceneId === scenes[i].id))
   }
+  assert.ok(out.every(s => s.source === 'continuity'), 'fallback arrows are explicit manual continuity suggestions')
 })
 
 test('existing links are not suggested again', () => {
@@ -82,13 +83,13 @@ test('refinement moves the arrow to the confirmed floor point', () => {
   assert.ok(Math.abs(out[0].pitch_deg * DEG - expected.pitch) < 1e-6)
 })
 
-test('refinement drops a window but never leaves a scene with no exit', () => {
+test('refinement drops rejected openings instead of inventing an exit', () => {
   const spec = { yaw: 0, pitch: 0, fovDeg: 50, size: 640 }
   const two = applyRefinement([door(20, 'a'), door(70, 'b')], [spec, spec], [{ n: 1, walkable: false }, { n: 2, walkable: true }])
   assert.equal(two.length, 1)
   assert.equal(two[0].leads_to, 'b')
   const one = applyRefinement([door(20, 'a')], [spec], [{ n: 1, walkable: false }])
-  assert.equal(one.length, 1, 'only exit is kept')
+  assert.equal(one.length, 0, 'the continuity planner, not vision, handles a scene with no detected exit')
 })
 
 test('refinement ignores a point far from the detection or above the horizon', () => {

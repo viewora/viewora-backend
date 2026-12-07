@@ -25,6 +25,7 @@ test('straight walkway: forward and back arrows, plus a skip-ahead', () => {
   assert.ok(Math.abs(ahead.yaw) < 1e-3)
   assert.ok(Math.abs(Math.abs(behind.yaw) - Math.PI) < 1e-3)
   const skip = mid.find(s => s.toSceneId === 'w0')!
+  assert.equal(skip.source, 'floor_plan')
   assert.ok(skip.pitch > ahead.pitch, 'farther marker sits higher (closer to the horizon)')
   assert.ok(skip.scale < ahead.scale, 'and smaller')
 })

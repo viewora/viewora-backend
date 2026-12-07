@@ -32,6 +32,7 @@ export type NavSuggestion = {
   label: string; doorwayDescription: string
   icon: string; scale: number
   confidence_hint: number
+  source: 'vision' | 'capture_order' | 'continuity' | 'floor_plan'
 }
 
 export const NAV_ICON          = 'nav-up'
@@ -181,7 +182,15 @@ export function planNavLinks(
   const walkPairs = zoneNeighbours(scenes, zones).map(([a, b]) => [scenes.indexOf(a), scenes.indexOf(b)] as const)
   const isAdjacent = (a: number, b: number) => walkPairs.some(([x, y]) => (x === a && y === b) || (x === b && y === a))
 
-  const push = (fromIdx: number, toIdx: number, door: PlanDoorway | null, yaw: number, pitch: number, confidence: number) => {
+  const push = (
+    fromIdx: number,
+    toIdx: number,
+    door: PlanDoorway | null,
+    yaw: number,
+    pitch: number,
+    confidence: number,
+    source: NavSuggestion['source'],
+  ) => {
     const a = scenes[fromIdx], b = scenes[toIdx]
     pairs.add(`${a.id}:${b.id}`)
     out.push({
@@ -194,6 +203,7 @@ export function planNavLinks(
       icon:  NAV_ICON,
       scale: door ? scaleFor(door.size_deg, 'nav') : 1,
       confidence_hint: confidence,
+      source,
     })
   }
 
@@ -231,7 +241,7 @@ export function planNavLinks(
     if (used.has(key) || pairs.has(pair)) continue
     const door = doorways[scenes[c.fromIdx].id][c.doorIdx]
     used.add(key)
-    push(c.fromIdx, c.toIdx, door, pctToYawRad(door.position_pct), door.pitch_deg * DEG_TO_RAD, door.confidence)
+    push(c.fromIdx, c.toIdx, door, pctToYawRad(door.position_pct), door.pitch_deg * DEG_TO_RAD, door.confidence, 'vision')
   }
 
   // ── 2. Keep the capture-order walk-through intact ─────────────────────────
@@ -253,12 +263,12 @@ export function planNavLinks(
       if (pick) {
         used.add(`${fromIdx}:${pick.idx}`)
         // An unmatched doorway is a weaker guess than a matched one.
-        push(fromIdx, toIdx, pick.door, pctToYawRad(pick.door.position_pct), pick.door.pitch_deg * DEG_TO_RAD, Math.min(pick.door.confidence, 55))
+        push(fromIdx, toIdx, pick.door, pctToYawRad(pick.door.position_pct), pick.door.pitch_deg * DEG_TO_RAD, Math.min(pick.door.confidence, 55), 'capture_order')
       } else {
         // No doorway seen: face back the way we came if the reverse link is known.
         const reverse = yawOf(scenes[toIdx].id, scenes[fromIdx].id)
         const yaw = freeYaw(out, scenes[fromIdx].id, reverse != null ? oppositeYawRad(reverse) : 0)
-        push(fromIdx, toIdx, null, yaw, DEFAULT_PITCH_RAD, 45)
+        push(fromIdx, toIdx, null, yaw, DEFAULT_PITCH_RAD, 45, 'continuity')
       }
     }
   }
@@ -330,6 +340,7 @@ export function ensureFullConnectivity(
       yaw, pitch: DEFAULT_PITCH_RAD, confidence_hint: 40,
       label: titleCase(to.newName || to.roomType || to.name || 'Next Room'),
       doorwayDescription: description, icon: NAV_ICON, scale: 1,
+      source: 'continuity',
     })
     outgoing.get(from.id)?.add(to.id)
     incoming.get(to.id)?.add(from.id)

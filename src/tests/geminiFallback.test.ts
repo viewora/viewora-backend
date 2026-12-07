@@ -11,6 +11,35 @@ function json(status: number, body: unknown): Response {
 
 const reply = (text: string) => ({ candidates: [{ content: { parts: [{ text }] } }] })
 
+test('sends per-feature model, schema, and thinking controls', async () => {
+  let requestedUrl = ''
+  let requestedBody: any
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    requestedUrl = url
+    requestedBody = JSON.parse(String(init?.body || '{}'))
+    return json(200, reply('{"ok":true}'))
+  }) as typeof fetch
+
+  try {
+    const { generateGemini } = await import('../utils/gemini.js')
+    await generateGemini({
+      apiKey: 'test',
+      model: 'gemini-feature-test',
+      parts: [{ text: 'hi' }],
+      responseJsonSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
+      thinkingLevel: 'MEDIUM',
+      maxOutputTokens: 1234,
+    })
+    assert.match(requestedUrl, /gemini-feature-test:generateContent/)
+    assert.equal(requestedBody.generationConfig.responseMimeType, 'application/json')
+    assert.equal(requestedBody.generationConfig.responseJsonSchema.required[0], 'ok')
+    assert.equal(requestedBody.generationConfig.thinkingConfig.thinkingLevel, 'MEDIUM')
+    assert.equal(requestedBody.generationConfig.maxOutputTokens, 1234)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
 test('falls back to another flash model when the main one is overloaded', async () => {
   const calls: string[] = []
   globalThis.fetch = (async (url: string) => {

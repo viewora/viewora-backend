@@ -3,6 +3,9 @@
 // differ per model — see GEMINI_MODEL in .env.example.
 
 export const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash'
+// Auto-link has a separate switch so it can be calibrated or rolled back
+// without changing listing copy, quote drafting, or vehicle analysis.
+export const GEMINI_AUTOLINK_MODEL = process.env.GEMINI_AUTOLINK_MODEL || GEMINI_MODEL
 // Photo edits (object removal / insertion). No free tier — every call is billed,
 // so it is only reachable through the plan's ai_image_edits_per_month allowance.
 // The Lite model is the cheapest; gemini-nano-banana-2.1 gives better quality.
@@ -134,13 +137,21 @@ export async function generateGemini(opts: {
   parts:            GeminiPart[]
   systemText?:      string
   json?:            boolean
+  responseJsonSchema?: Record<string, unknown>
+  model?:            string
+  temperature?:      number
+  thinkingLevel?:    'LOW' | 'MEDIUM' | 'HIGH'
   maxOutputTokens?: number
 }): Promise<string> {
-  const data = await postGemini(GEMINI_MODEL, opts.apiKey, JSON.stringify({
+  const model = opts.model || GEMINI_MODEL
+  const data = await postGemini(model, opts.apiKey, JSON.stringify({
     ...(opts.systemText ? { systemInstruction: { parts: [{ text: opts.systemText }] } } : {}),
     contents:         [{ role: 'user', parts: opts.parts }],
     generationConfig: {
-      ...(opts.json ? { responseMimeType: 'application/json' } : {}),
+      ...(opts.json || opts.responseJsonSchema ? { responseMimeType: 'application/json' } : {}),
+      ...(opts.responseJsonSchema ? { responseJsonSchema: opts.responseJsonSchema } : {}),
+      ...(opts.temperature != null ? { temperature: opts.temperature } : {}),
+      ...(opts.thinkingLevel ? { thinkingConfig: { thinkingLevel: opts.thinkingLevel } } : {}),
       // Generous: thinking models spend part of this budget before answering
       maxOutputTokens: opts.maxOutputTokens ?? 8192,
     },

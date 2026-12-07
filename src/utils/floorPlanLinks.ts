@@ -118,6 +118,7 @@ export function planFloorPlanLinks(opts: {
           // Farther = smaller, like markers receding on a floor.
           scale: Math.round(Math.min(1.1, Math.max(0.6, 1.2 - 0.18 * steps)) * 20) / 20,
           confidence_hint: Math.max(50, 95 - rank * 8),
+          source: 'floor_plan',
         })
       })
     })

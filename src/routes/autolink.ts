@@ -1,7 +1,7 @@
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { parseWithSchema } from '../utils/validation.js'
-import { generateGemini, parseGeminiJson, GEMINI_MODEL, type GeminiPart } from '../utils/gemini.js'
+import { generateGemini, parseGeminiJson, GEMINI_AUTOLINK_MODEL, type GeminiPart } from '../utils/gemini.js'
 import { industryBrief } from '../utils/industry.js'
 import { consumeAi, AiLimitError } from '../utils/aiUsage.js'
 import {
@@ -19,9 +19,10 @@ const spaceParamsSchema = z.object({ spaceId: z.string().uuid() })
 // Each scene costs two vision calls (overview + doorway close-ups), ~10-20 s.
 // The run streams progress over SSE, so a long tour does not time out.
 const MAX_SCENES           = 40
-const CONFIDENCE_THRESHOLD = 50   // low enough to keep forced fallback doorways (confidence 60)
+const CONFIDENCE_THRESHOLD = 60
 const DEG_TO_RAD           = Math.PI / 180
 const DEDUP_MIN_ANGLE_RAD  = 0.18   // ~10° — closer than this = duplicate
+export const AUTO_LINK_PROMPT_VERSION = 'autolink-v2-2026-12-07'
 
 type InfoCategory = 'feature' | 'view' | 'highlight'
 
@@ -58,6 +59,67 @@ type SceneAnalysis = {
 const EMPTY_ANALYSIS: Omit<SceneAnalysis, 'model_used'> = {
   room_type: 'room', new_name: '', doorways: [], info_hotspots: [], remove_ids: [],
   fixes: [], start_view_pct: null, group: '',
+}
+
+// Gemini constrains generation to this shape; the sanitising code below still
+// validates ranges, IDs, and geometry because provider schemas are not a trust boundary.
+export const AUTO_LINK_RESPONSE_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    room_type: { type: 'string' },
+    new_name: { type: 'string' },
+    group: { type: 'string' },
+    start_view: {
+      type: 'object', additionalProperties: false,
+      properties: { view: { type: 'integer', minimum: 1, maximum: VIEW_YAWS_DEG.length }, x: { type: 'number', minimum: 0, maximum: 1000 } },
+      required: ['view', 'x'],
+    },
+    doorways: {
+      type: 'array', maxItems: 16,
+      items: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          view: { type: 'integer', minimum: 1, maximum: VIEW_YAWS_DEG.length },
+          box_2d: { type: 'array', minItems: 4, maxItems: 4, items: { type: 'number', minimum: 0, maximum: 1000 } },
+          kind: { type: 'string', enum: ['door', 'archway', 'stairs_up', 'stairs_down', 'outdoor'] },
+          leads_to: { type: 'string' },
+          to: { type: 'integer', minimum: 0 },
+          confidence: { type: 'integer', minimum: 0, maximum: 100 },
+        },
+        required: ['view', 'box_2d', 'kind', 'leads_to', 'to', 'confidence'],
+      },
+    },
+    info_hotspots: {
+      type: 'array', maxItems: 3,
+      items: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          view: { type: 'integer', minimum: 1, maximum: VIEW_YAWS_DEG.length },
+          box_2d: { type: 'array', minItems: 4, maxItems: 4, items: { type: 'number', minimum: 0, maximum: 1000 } },
+          category: { type: 'string', enum: ['feature', 'view', 'highlight'] },
+          label: { type: 'string' },
+          description: { type: 'string' },
+        },
+        required: ['view', 'box_2d', 'category', 'label', 'description'],
+      },
+    },
+    remove_ids: { type: 'array', items: { type: 'string' } },
+    fix_hotspots: {
+      type: 'array',
+      items: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          id: { type: 'string' },
+          view: { type: 'integer', minimum: 1, maximum: VIEW_YAWS_DEG.length },
+          box_2d: { type: 'array', minItems: 4, maxItems: 4, items: { type: 'number', minimum: 0, maximum: 1000 } },
+          label: { type: 'string' },
+        },
+        required: ['id'],
+      },
+    },
+  },
+  required: ['room_type', 'new_name', 'group', 'start_view', 'doorways', 'info_hotspots', 'remove_ids', 'fix_hotspots'],
 }
 
 // ── Hotspot styling — mirrors the editor's icon set (viewora-app shared/utils/hotspotIcons.ts)
@@ -159,18 +221,10 @@ KIND: "door" (doorway/sliding door) | "archway" (open arch or corridor) | "stair
 LIST EVERY walkable opening, not just one or two — visitors use them to jump straight to any room.
 TO: the number of the scene in <tour_scenes> this opening leads to, judged from what you can see
   through it and the scene names. Use 0 when you cannot tell — a wrong number is worse than 0.
-CONFIDENCE: 90-100 = crystal clear | 75-89 = clear, minor uncertainty | 60-74 = probable | <58 = OMIT
-
-CRITICAL — REACHABILITY RULE:
-Every scene in the tour MUST have at least one navigation doorway so visitors can continue the tour.
-If you cannot see a clear open doorway, you MUST still suggest the MOST LIKELY exit point based on:
-  • The direction the previous/next scene seems to be (use scene names as clues)
-  • The brightest or most open-looking area of the image
-  • The area with the least furniture obstruction
-  • Default to the centre of view 1 with confidence=60 only if truly nothing is visible
-A scene with zero doorways = a dead end = the tour is broken. This is the worst possible outcome.
-It is ALWAYS better to suggest a low-confidence doorway at a reasonable position than to leave
-a scene with no navigation at all.
+CONFIDENCE: 90-100 = crystal clear | 75-89 = clear, minor uncertainty | 60-74 = probable | <60 = OMIT
+If no walkable opening is genuinely visible, return an empty doorways list. Never invent an exit,
+place an arrow on a bright/open area, or default to the centre. The planner handles tour continuity
+separately and marks its fallback for manual placement.
 </navigation_rules>
 
 <info_hotspot_rules>
@@ -317,6 +371,26 @@ Each numbered photo is a close-up centred on something that was detected as a wa
   should be painted — the centre of the threshold, or the first step for stairs. Must be on the floor.
 Return ONLY JSON: {"checks":[{"n":<photo number>,"walkable":<bool>,"point":[<y>,<x>]}]}`
 
+const REFINE_RESPONSE_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    checks: {
+      type: 'array', maxItems: REFINE_MAX,
+      items: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          n: { type: 'integer', minimum: 1, maximum: REFINE_MAX },
+          walkable: { type: 'boolean' },
+          point: { type: 'array', minItems: 2, maxItems: 2, items: { type: 'number', minimum: 0, maximum: 1000 } },
+        },
+        required: ['n', 'walkable'],
+      },
+    },
+  },
+  required: ['checks'],
+}
+
 function refineSpec(d: Doorway): ViewSpec {
   // Tilt down towards the floor point so the threshold is well inside the frame.
   const pitch = Math.max(-35, Math.min(10, d.pitch_deg + 6)) * DEG_TO_RAD
@@ -356,8 +430,7 @@ export function applyRefinement(
     }
     out.push(d)
   })
-  // Never refine a scene down to zero exits.
-  return out.length ? out : doorways.slice(0, 1)
+  return out
 }
 
 async function refineDoorways(src: EquirectSource, doorways: Doorway[], apiKey: string): Promise<Doorway[]> {
@@ -370,7 +443,14 @@ async function refineDoorways(src: EquirectSource, doorways: Doorway[], apiKey: 
     parts.push({ text: `Photo ${i + 1}:` })
     parts.push({ inline_data: { mime_type: 'image/jpeg', data: jpeg.toString('base64') } })
   }
-  const text = await generateGemini({ apiKey, parts, json: true })
+  const text = await generateGemini({
+    apiKey,
+    parts,
+    model: GEMINI_AUTOLINK_MODEL,
+    responseJsonSchema: REFINE_RESPONSE_SCHEMA,
+    thinkingLevel: 'LOW',
+    maxOutputTokens: 2048,
+  })
   const refined = applyRefinement(head, specs, parseGeminiJson(text)?.checks)
   return [...refined, ...doorways.slice(REFINE_MAX)]
 }
@@ -413,13 +493,20 @@ async function callGemini(
     parts.push({ inline_data: { mime_type: 'image/jpeg', data: v.jpegB64 } })
   }
 
-  const text = await generateGemini({ apiKey, parts, json: true })
+  const text = await generateGemini({
+    apiKey,
+    parts,
+    model: GEMINI_AUTOLINK_MODEL,
+    responseJsonSchema: AUTO_LINK_RESPONSE_SCHEMA,
+    thinkingLevel: 'MEDIUM',
+    maxOutputTokens: 8192,
+  })
 
   let parsed: any
   try {
     parsed = parseGeminiJson(text)
   } catch {
-    return { ...EMPTY_ANALYSIS, model_used: GEMINI_MODEL }
+    return { ...EMPTY_ANALYSIS, model_used: GEMINI_AUTOLINK_MODEL }
   }
 
   const doorways: Doorway[] = Array.isArray(parsed.doorways)
@@ -502,7 +589,7 @@ async function callGemini(
     fixes,
     start_view_pct: startViewPct,
     group:          cleanText(parsed.group, 40),
-    model_used:     GEMINI_MODEL,
+    model_used:     GEMINI_AUTOLINK_MODEL,
   }
 }
 
@@ -536,6 +623,20 @@ const defaultCorsOrigins = [
 const configuredCorsOrigins = process.env.CORS_ORIGIN
   ? process.env.CORS_ORIGIN.split(',').map(normalizeOriginPattern).filter(Boolean)
   : defaultCorsOrigins
+
+function presentSuggestion(s: ReturnType<typeof planNavLinks>[number]) {
+  const { confidence_hint, ...rest } = s
+  const confidence = Math.max(0, Math.min(1, confidence_hint > 1 ? confidence_hint / 100 : confidence_hint))
+  const reviewLevel = s.source === 'continuity' || s.source === 'capture_order' || confidence < 0.6
+    ? 'manual'
+    : confidence >= 0.85 ? 'ready' : 'review'
+  return {
+    ...rest,
+    confidence,
+    reviewLevel,
+    selectedByDefault: reviewLevel === 'ready',
+  }
+}
 
 
 export default async function (fastify: FastifyInstance) {
@@ -584,10 +685,7 @@ export default async function (fastify: FastifyInstance) {
       zones: interiorZones(links),
     })
     return reply.send({
-      suggestions: result.suggestions.map(({ confidence_hint, ...s }) => ({
-        ...s,
-        confidence: confidence_hint > 1 ? confidence_hint / 100 : confidence_hint,
-      })),
+      suggestions: result.suggestions.map(presentSuggestion),
       unpinned:    result.unpinned,
       noDirection: result.noDirection,
       loneFloors:  result.loneFloors,
@@ -629,12 +727,16 @@ export default async function (fastify: FastifyInstance) {
       .eq('status', 'ready')
       .order('captured_at', { ascending: true, nullsFirst: false })
       .order('order_index', { ascending: true })
-      .limit(MAX_SCENES)
+      .limit(MAX_SCENES + 1)
 
     if (scenesErr || !scenes?.length)
       return reply.code(400).send({ statusMessage: 'No ready scenes found for this tour.' })
     if (scenes.length < 2)
       return reply.code(400).send({ statusMessage: 'You need at least 2 ready scenes to auto-link.' })
+    if (scenes.length > MAX_SCENES)
+      return reply.code(400).send({
+        statusMessage: `This tour has more than ${MAX_SCENES} scenes. Use floor-plan linking, or split the tour into smaller areas before AI analysis. No scenes were analysed and no credit was used.`,
+      })
 
     // One auto-link run = one AI request against the plan's monthly allowance
     let refundAi: () => Promise<void>
@@ -782,7 +884,7 @@ export default async function (fastify: FastifyInstance) {
       linkedPairs,
       interiorZones((allHotspots ?? []) as LinkRow[]),   // car interiors: no floor arrows in/out
     )
-    const suggestions = planned.map(({ confidence_hint: _c, ...s }) => s)
+    const suggestions = planned.map(presentSuggestion)
 
     // ── Info hotspot suggestions ────────────────────────────────────────────
     const infoHotspots = analyses.flatMap(a => {
@@ -892,6 +994,8 @@ export default async function (fastify: FastifyInstance) {
         sceneRenames,
         sceneSettings,
         sceneCount: scenes.length,
+        promptVersion: AUTO_LINK_PROMPT_VERSION,
+        model: GEMINI_AUTOLINK_MODEL,
       })
     } catch (err: any) {
       fastify.log.error({ err: err.message }, '[autolink] fatal error during SSE stream')
