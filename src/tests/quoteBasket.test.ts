@@ -112,3 +112,18 @@ test('staff see every property in the answers', () => {
   assert.match(props[0].value, /^Hotels and lodges · Hotel · .*Extras: video · same place as the one before$/)
   assert.match(props[1].value, /1 bedroom.*Naivasha$/)
 })
+
+test('answers view: organisations show role, organisation and the tile name of each extra place', () => {
+  const rows = Object.fromEntries(answersView({
+    moduleKey: 'institutions', flags: ['industry:healthcare'], clientType: 'manager',
+    contactRole: 'other', contactTitle: 'Head of Nursing', organisation: 'Mama Lucy Hospital',
+    answers: {
+      details: { kind: 'hospital', beds: '50' }, addons: {}, location: { town: 'Embakasi' },
+      items: [{ moduleKey: 'institutions', details: { kind: 'school', school_size: 'large' }, addons: {} }],
+    },
+  }).map(r => [r.label, r.value]))
+  assert.equal(rows['Industry'], 'Hospitals and clinics')
+  assert.equal(rows['Who they are'], 'Head of Nursing')
+  assert.equal(rows['Organisation'], 'Mama Lucy Hospital')
+  assert.equal(rows['Property 2'], 'Schools and universities · Large primary or secondary school · same place as the one before')
+})

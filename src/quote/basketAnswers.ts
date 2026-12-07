@@ -57,8 +57,12 @@ export function basketEntries(req: RequestLike): Array<BasketEntry & { moduleKey
 export function basketTitles(entries: Array<BasketEntry & { moduleKey: string }>): ItemTitle[] {
   if (entries.length < 2) return []
   return entries.map((e, i) => {
-    const firstChoice = e.module.questions.find(q => q.type === 'choice' && e.answers.details[q.id] !== undefined)
-    const picked = firstChoice?.options?.find(o => o.value === String(e.answers.details[firstChoice.id]))?.label
+    const answered = e.module.questions.filter(q => q.type === 'choice' && e.answers.details[q.id] !== undefined)
+    const labelOf = (q?: typeof answered[number]) => q?.options?.find(o => o.value === String(e.answers.details[q.id]))?.label
+    // A place that is a tile of its own (a school) is named by the next answer ("Large primary or secondary school")
+    const onlyPlace = (q: typeof answered[number]) => Object.values(SECTORS).some(x =>
+      x.module === e.moduleKey && x.question === q.id && x.values.length === 1 && (x.values as readonly string[]).includes(String(e.answers.details[q.id])))
+    const picked = labelOf(answered[0] && onlyPlace(answered[0]) && answered[1] ? answered[1] : answered[0])
     const where = e.answers.location?.town?.trim()
     // A module split into tiles (hospitals, schools, offices, worship) is named by the place itself
     const split = Object.values(SECTORS).some(x => x.module === e.moduleKey)

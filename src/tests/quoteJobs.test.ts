@@ -13,6 +13,7 @@ import { rateTableV1 } from '../quote/seed/rateTable.v1.js'
 import { docFromEngine } from '../quote/desk.js'
 import { price } from '../quote/engine/price.js'
 import { modules } from '../quote/modules/index.js'
+import { basketTitles } from '../quote/basketAnswers.js'
 import { DEFAULT_BOOKING, bookingDays, csvCell, payBlocker, profit, slotOpen, trackerCsv, type JobRecord } from '../quote/jobs.js'
 import { fakePaystack, paystackFromEnv, signatureValid } from '../quote/paystack.js'
 import { issueInvoice } from '../quote/invoicing.js'
@@ -536,6 +537,7 @@ test('organisations: role and organisation are kept, shown to the client, and ed
   await patch({ step: 'where', location: { town: 'Kilimani, Nairobi' }, itemLocations: [null], timing: 'this_month' })
   const quote = t.store.dump().quotes.at(-1)!
   assert.deepEqual(quote.items!.map(i => i.title), ['Hospital, Kilimani, Nairobi', 'Clinic or dental practice, Kilimani, Nairobi'])
+  assert.equal(basketTitles([{ module: modules.institutions, moduleKey: 'institutions', answers: { details: { kind: 'school', school_size: 'large' }, addons: {}, location: { town: 'Thika' } } } as any, { module: modules.homes, moduleKey: 'homes', answers: { details: {}, addons: {} } } as any])[0].title, 'Large primary or secondary school, Thika')
 
   // The lead list and page show it; search finds the organisation
   const list = (await t.call('GET', '/admin/quote/leads?q=lucy', SALES)).json()
