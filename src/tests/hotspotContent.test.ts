@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { HotspotContentSchema } from '../routes/hotspots.js'
+import { CreateHotspotBodySchema, HotspotContentSchema } from '../routes/hotspots.js'
 
 const tri = [{ yaw: 0, pitch: 0 }, { yaw: 0.2, pitch: 0 }, { yaw: 0.1, pitch: -0.2 }]
 
@@ -76,4 +76,11 @@ test('highlights: order and hidden', () => {
   assert.ok(HotspotContentSchema.safeParse({ kind: 'object', points: pts, order: 3, hidden: true }).success)
   assert.ok(!HotspotContentSchema.safeParse({ kind: 'object', points: pts, order: -1 }).success)
   assert.ok(!HotspotContentSchema.safeParse({ kind: 'object', points: pts, order: 1.5 }).success)
+})
+
+test('background editor tools can provide a safe request-only idempotency key', () => {
+  const base = { type: 'info', yaw: 0, pitch: 0, label: 'Feature' }
+  assert.equal(CreateHotspotBodySchema.safeParse({ ...base, idempotency_key: 'autolink_run_123456_info_1' }).success, true)
+  assert.equal(CreateHotspotBodySchema.safeParse({ ...base, idempotency_key: 'short' }).success, false)
+  assert.equal(CreateHotspotBodySchema.safeParse({ ...base, idempotency_key: 'bad key with spaces' }).success, false)
 })

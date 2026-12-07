@@ -86,13 +86,16 @@ export const HotspotContentSchema = z.object({
 
 const HotspotTypeSchema = z.enum(['info', 'scene_link', 'url', 'video', 'youtube'])
 
-const CreateHotspotBodySchema = z.object({
+export const CreateHotspotBodySchema = z.object({
   type: HotspotTypeSchema,
   yaw: z.number().min(-180).max(180),
   pitch: z.number().min(-90).max(90),
   label: z.string().max(60).optional(),
   target_scene_id: z.string().uuid().optional().nullable(),
   content: HotspotContentSchema.optional(),
+  // Request-only key used by long-running editor tools. It is kept in Redis,
+  // never written into the public hotspot content.
+  idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{12,180}$/).optional(),
 }).refine(data => {
   if (data.type === 'scene_link' && !data.target_scene_id) return false
   if (data.type === 'url' && !data.content?.url) return false
@@ -181,27 +184,47 @@ export default async function hotspotsRoutes(fastify: FastifyInstance) {
     const scene = await verifySceneOwnership(params.sceneId, userId)
     if (!scene) return reply.code(404).send({ statusMessage: 'Scene not found' })
 
+    const { idempotency_key: idempotencyKey, ...hotspotBody } = body
+    const idempotencyCacheKey = idempotencyKey ? `hotspot-create:${userId}:${idempotencyKey}` : null
+    if (idempotencyCacheKey && fastify.redis) {
+      const existingId = await fastify.redis.get(idempotencyCacheKey)
+      if (existingId) {
+        const { data: existing } = await fastify.supabase.from('hotspots').select('*').eq('id', existingId).maybeSingle()
+        if (existing?.scene_id === params.sceneId) return reply.code(200).send({ hotspot: existing, idempotent: true })
+      }
+    }
+
     // For scene_link: verify target belongs to the same space
-    if (body.type === 'scene_link' && body.target_scene_id) {
+    if (hotspotBody.type === 'scene_link' && hotspotBody.target_scene_id) {
       const { data: targetScene } = await fastify.supabase
         .from('scenes')
         .select('space_id')
-        .eq('id', body.target_scene_id)
+        .eq('id', hotspotBody.target_scene_id)
         .single()
       if (!targetScene || targetScene.space_id !== scene.space_id) {
         return reply.code(400).send({ statusMessage: 'Target scene must be in the same space' })
+      }
+      if (idempotencyKey) {
+        const { data: existingLink } = await fastify.supabase.from('hotspots').select('*')
+          .eq('scene_id', params.sceneId).eq('type', 'scene_link')
+          .eq('target_scene_id', hotspotBody.target_scene_id).maybeSingle()
+        if (existingLink) {
+          if (idempotencyCacheKey && fastify.redis) await fastify.redis.setEx(idempotencyCacheKey, 24 * 60 * 60, existingLink.id)
+          return reply.code(200).send({ hotspot: existingLink, idempotent: true })
+        }
       }
     }
 
     const { data: hotspot, error } = await fastify.supabase
       .from('hotspots')
-      .insert({ scene_id: params.sceneId, ...body })
+      .insert({ scene_id: params.sceneId, ...hotspotBody })
       .select()
       .single()
     if (error) {
       fastify.log.error(error)
       return reply.code(500).send({ statusMessage: 'Failed to create hotspot' })
     }
+    if (idempotencyCacheKey && fastify.redis) await fastify.redis.setEx(idempotencyCacheKey, 24 * 60 * 60, hotspot.id).catch(() => {})
     
     // Invalidate public cache
     await invalidateTourCache(fastify, scene.space_id, slugOf(scene))
@@ -222,7 +245,7 @@ export default async function hotspotsRoutes(fastify: FastifyInstance) {
     const scene = await verifySceneOwnership(params.sceneId, userId)
     if (!scene) return reply.code(404).send({ statusMessage: 'Scene not found' })
 
-    const rows = body.hotspots.map(h => ({ scene_id: params.sceneId, ...h }))
+    const rows = body.hotspots.map(({ idempotency_key: _requestOnly, ...h }) => ({ scene_id: params.sceneId, ...h }))
     const { data: hotspots, error } = await fastify.supabase
       .from('hotspots')
       .insert(rows)

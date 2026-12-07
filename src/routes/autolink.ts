@@ -1,4 +1,5 @@
 import { FastifyInstance } from 'fastify'
+import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { parseWithSchema } from '../utils/validation.js'
 import { generateGemini, parseGeminiJson, GEMINI_AUTOLINK_MODEL, type GeminiPart } from '../utils/gemini.js'
@@ -13,8 +14,19 @@ import {
   type DoorwayKind, type PlanDoorway,
 } from '../utils/autoLinkPlan.js'
 import { planFloorPlanLinks, type FloorInfo } from '../utils/floorPlanLinks.js'
+import {
+  autoLinkActiveKey,
+  autoLinkStatusKey,
+  claimAutoLinkRun,
+  readAutoLinkStatus,
+  readLatestAutoLinkStatus,
+  releaseAutoLinkRun,
+  writeAutoLinkStatus,
+} from '../utils/autoLinkJob.js'
 
 const spaceParamsSchema = z.object({ spaceId: z.string().uuid() })
+const autoLinkRunParamsSchema = z.object({ spaceId: z.string().uuid(), runId: z.string().uuid() })
+const autoLinkStartSchema = z.object({ force: z.boolean().optional().default(false) })
 
 // Each scene costs two vision calls (overview + doorway close-ups), ~10-20 s.
 // The run streams progress over SSE, so a long tour does not time out.
@@ -595,35 +607,6 @@ async function callGemini(
 
 // ── Route ──────────────────────────────────────────────────────────────────
 
-// Duplicated from index.ts to handle CORS in this hijacked route
-function normalizeOriginPattern(value: string): string {
-  return value.trim().toLowerCase()
-}
-
-function isOriginAllowed(origin: string, patterns: string[]): boolean {
-  const normalizedOrigin = normalizeOriginPattern(origin)
-  return patterns.some((pattern) => {
-    if (!pattern) return false
-    if (pattern.includes('*')) {
-      const regex = new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`)
-      return regex.test(normalizedOrigin)
-    }
-    return normalizedOrigin === pattern
-  })
-}
-
-const defaultCorsOrigins = [
-  'http://localhost:3000',
-  'http://localhost:3001',
-  'https://viewora.software',
-  'https://app.viewora.software',
-  'https://*.vercel.app',
-].map(normalizeOriginPattern)
-
-const configuredCorsOrigins = process.env.CORS_ORIGIN
-  ? process.env.CORS_ORIGIN.split(',').map(normalizeOriginPattern).filter(Boolean)
-  : defaultCorsOrigins
-
 function presentSuggestion(s: ReturnType<typeof planNavLinks>[number]) {
   const { confidence_hint, ...rest } = s
   const confidence = Math.max(0, Math.min(1, confidence_hint > 1 ? confidence_hint / 100 : confidence_hint))
@@ -635,6 +618,195 @@ function presentSuggestion(s: ReturnType<typeof planNavLinks>[number]) {
     confidence,
     reviewLevel,
     selectedByDefault: reviewLevel === 'ready',
+  }
+}
+
+export type AutoLinkAnalysisRow = { sceneId: string } & SceneAnalysis
+
+export type AutoLinkAnalysisResult = {
+  result: Record<string, unknown>
+  analyses: Record<string, AutoLinkAnalysisRow>
+  failedScenes: Array<{ sceneId: string; sceneName: string; reason: string }>
+  sceneCount: number
+}
+
+/**
+ * Runs the expensive vision work independently of an HTTP connection. The
+ * worker checkpoints every completed scene, so a process restart continues
+ * from the remaining scenes instead of spending the user's allowance twice.
+ */
+export async function runAutoLinkAnalysis(
+  fastify: FastifyInstance,
+  opts: {
+    spaceId: string
+    apiKey: string
+    previous?: Record<string, AutoLinkAnalysisRow>
+    onlySceneIds?: string[]
+    onProgress?: (value: { sceneIndex: number; total: number; sceneId: string; sceneName: string; completed: number; failed: number }) => Promise<void>
+    onCheckpoint?: (analyses: Record<string, AutoLinkAnalysisRow>) => Promise<void>
+  },
+): Promise<AutoLinkAnalysisResult> {
+  const { data: space } = await fastify.supabase.from('properties')
+    .select('id, title, property_type, location_text').eq('id', opts.spaceId).single()
+  if (!space) throw new Error('Space not found.')
+
+  const { data: scenes, error: scenesErr } = await fastify.supabase.from('scenes')
+    .select('id, name, thumbnail_url, order_index, captured_at, initial_yaw, initial_pitch, group_name')
+    .eq('space_id', opts.spaceId).eq('status', 'ready')
+    .order('captured_at', { ascending: true, nullsFirst: false })
+    .order('order_index', { ascending: true }).limit(MAX_SCENES + 1)
+  if (scenesErr || !scenes?.length) throw new Error('No ready scenes found for this tour.')
+  if (scenes.length < 2) throw new Error('You need at least 2 ready scenes to auto-link.')
+  if (scenes.length > MAX_SCENES) throw new Error(`This tour has more than ${MAX_SCENES} scenes.`)
+
+  const sceneIds = scenes.map(s => s.id)
+  const { data: allHotspots } = await fastify.supabase.from('hotspots')
+    .select('id, scene_id, type, label, yaw, pitch, target_scene_id, content').in('scene_id', sceneIds)
+  const hotspotsByScene: Record<string, any[]> = {}
+  for (const h of (allHotspots ?? [])) (hotspotsByScene[h.scene_id] ??= []).push(h)
+  const linkedPairs = new Set<string>((allHotspots ?? [])
+    .filter((h: any) => h.type === 'scene_link' && h.target_scene_id)
+    .map((h: any) => `${h.scene_id}:${h.target_scene_id}`))
+
+  const spaceType = String(space.property_type || 'other')
+  const spaceTitle = String(space.title || 'Property')
+  const locationText = String(space.location_text || '')
+  const only = opts.onlySceneIds?.length ? new Set(opts.onlySceneIds) : null
+  const byScene: Record<string, AutoLinkAnalysisRow> = { ...(opts.previous ?? {}) }
+  const failedReasons = new Map<string, string>()
+
+  for (let i = 0; i < scenes.length; i++) {
+    const scene = scenes[i]
+    const previous = byScene[scene.id]
+    const shouldRun = only ? only.has(scene.id) : !previous || previous.model_used === 'error'
+    if (!shouldRun && previous) continue
+
+    const completedBefore = scenes.filter(s => byScene[s.id] && byScene[s.id].model_used !== 'error').length
+    const failedBefore = scenes.filter(s =>
+      byScene[s.id]?.model_used === 'error' && (!only || !only.has(s.id))).length
+    await opts.onProgress?.({
+      sceneIndex: i + 1, total: scenes.length, sceneId: scene.id,
+      sceneName: scene.name || `Scene ${i + 1}`, completed: completedBefore, failed: failedBefore,
+    })
+
+    if (!scene.thumbnail_url) {
+      byScene[scene.id] = { sceneId: scene.id, ...EMPTY_ANALYSIS, model_used: 'none' }
+      failedReasons.set(scene.id, 'This scene has no panorama preview yet.')
+      await opts.onCheckpoint?.(byScene)
+      continue
+    }
+
+    const existing = (hotspotsByScene[scene.id] ?? []).map((h: any) => ({
+      id: h.id, type: h.type,
+      label: h.label || (h.type === 'scene_link' ? 'Navigation' : 'Info'),
+      yaw: Number(h.yaw || 0), pitch: Number(h.pitch || 0),
+    }))
+    const context = buildSceneContext({
+      spaceTitle, spaceType, locationText, totalScenes: scenes.length, sceneIndex: i,
+      sceneName: scene.name || `Scene ${i + 1}`, sceneGroup: scene.group_name || null,
+      prevSceneName: i > 0 ? scenes[i - 1].name || null : null,
+      nextSceneName: i < scenes.length - 1 ? scenes[i + 1].name || null : null,
+      allSceneNames: scenes.map((s, k) => cleanText(s.name, 60).replace(/["<>]/g, '') || `Scene ${k + 1}`),
+      existingHotspots: existing,
+    })
+    try {
+      const analysis = await callGemini(scene.thumbnail_url, context, opts.apiKey, new Set(existing.map(h => h.id)))
+      byScene[scene.id] = { sceneId: scene.id, ...analysis }
+      failedReasons.delete(scene.id)
+      fastify.log.info({ sceneId: scene.id, doorways: analysis.doorways.length, model: analysis.model_used }, '[autolink] scene analysed')
+    } catch (err: any) {
+      byScene[scene.id] = { sceneId: scene.id, ...EMPTY_ANALYSIS, model_used: 'error' }
+      failedReasons.set(scene.id, cleanText(err?.message || 'Vision analysis failed.', 180))
+      fastify.log.warn({ err: err?.message, sceneId: scene.id }, '[autolink] scene analysis failed')
+    }
+    await opts.onCheckpoint?.(byScene)
+    if (i < scenes.length - 1) await new Promise(resolve => setTimeout(resolve, 250))
+  }
+
+  const analyses = scenes.map(scene => byScene[scene.id] ?? ({ sceneId: scene.id, ...EMPTY_ANALYSIS, model_used: 'none' }))
+  const failedScenes = analyses
+    .filter(a => a.model_used === 'error' || a.model_used === 'none')
+    .map(a => ({
+      sceneId: a.sceneId,
+      sceneName: scenes.find(s => s.id === a.sceneId)?.name || 'Scene',
+      reason: failedReasons.get(a.sceneId) || (a.model_used === 'none' ? 'No panorama preview.' : 'Vision analysis failed.'),
+    }))
+  const byId = Object.fromEntries(analyses.map(a => [a.sceneId, a]))
+  const planned = planNavLinks(
+    scenes.map(s => ({
+      id: s.id, name: s.name || '',
+      roomType: byId[s.id]?.room_type !== 'room' ? byId[s.id]?.room_type : undefined,
+      newName: byId[s.id]?.new_name || undefined,
+    })),
+    Object.fromEntries(analyses.map(a => [a.sceneId, a.doorways])),
+    linkedPairs,
+    interiorZones((allHotspots ?? []) as LinkRow[]),
+  )
+  const suggestions = planned.map(presentSuggestion)
+  const infoHotspots = analyses.flatMap(a => {
+    const scene = scenes.find(s => s.id === a.sceneId)
+    return a.info_hotspots.map((h, i) => ({
+      _id: `ih_${a.sceneId}_${i}`, sceneId: a.sceneId, sceneName: scene?.name || '',
+      yaw: parseFloat(pctToYawRad(h.position_pct).toFixed(4)),
+      pitch: parseFloat((h.pitch_deg * DEG_TO_RAD).toFixed(4)),
+      label: h.label, description: h.description || '', category: h.category,
+      icon: INFO_ICON[h.category], scale: scaleFor(h.size_deg, 'info'), labelBold: h.category === 'highlight',
+    }))
+  })
+  const MIN_MOVE_RAD = 3 * DEG_TO_RAD
+  const hotspotFixes = analyses.flatMap(a => a.fixes.flatMap(f => {
+    const h = (allHotspots ?? []).find((x: any) => x.id === f.id) as any
+    if (!h) return []
+    const fix: Record<string, any> = {}
+    if (f.position_pct != null && f.pitch_deg != null) {
+      const yaw = pctToYawRad(f.position_pct), pitch = f.pitch_deg * DEG_TO_RAD
+      const moved = Math.hypot(angularDist(yaw, Number(h.yaw || 0)), pitch - Number(h.pitch || 0))
+      if (moved >= MIN_MOVE_RAD) Object.assign(fix, { yaw: parseFloat(yaw.toFixed(4)), pitch: parseFloat(pitch.toFixed(4)), moveDeg: Math.round(moved / DEG_TO_RAD) })
+    }
+    if (f.label && f.label !== (h.label || '')) fix.newLabel = f.label
+    return Object.keys(fix).length ? [{
+      _id: `fix_${f.id}`, hotspotId: f.id, sceneId: h.scene_id,
+      sceneName: scenes.find(s => s.id === h.scene_id)?.name || '',
+      label: h.label || (h.type === 'scene_link' ? 'Navigation' : 'Info'), type: h.type, ...fix,
+    }] : []
+  }))
+  const sceneSettings = scenes.flatMap(s => {
+    const a = byId[s.id]
+    const setting: Record<string, any> = {}
+    const hasStartView = Number(s.initial_yaw || 0) !== 0 || Number(s.initial_pitch || 0) !== 0
+    if (!hasStartView && a?.start_view_pct != null) {
+      const yawDeg = Math.round(pctToYawRad(a.start_view_pct) / DEG_TO_RAD)
+      if (yawDeg !== 0) setting.initialYawDeg = yawDeg
+    }
+    if (!s.group_name && a?.group && a.group.toLowerCase() !== 'other') setting.group = a.group
+    return Object.keys(setting).length ? [{ _id: `set_${s.id}`, sceneId: s.id, sceneName: s.name || '', ...setting }] : []
+  })
+  const hotspotDeletions = analyses.flatMap(a => a.remove_ids.flatMap(id => {
+    const h = (allHotspots ?? []).find((x: any) => x.id === id) as any
+    if (!h) return []
+    return [{ _id: `del_${id}`, hotspotId: id, sceneId: h.scene_id,
+      sceneName: scenes.find(s => s.id === h.scene_id)?.name || '',
+      label: h.label || 'Unlabelled hotspot', type: h.type }]
+  }))
+  const sceneRenames = scenes.flatMap(s => {
+    const a = byId[s.id]
+    if (!a) return []
+    const suggestedRaw = a.new_name || a.room_type
+    const suggested = titleCase(suggestedRaw)
+    if (!suggestedRaw || suggestedRaw === 'room' || suggested.toLowerCase() === (s.name || '').toLowerCase().trim()) return []
+    return /^scene\s+\d+$/i.test(s.name || '') || a.new_name
+      ? [{ sceneId: s.id, currentName: s.name, suggestedName: suggested }]
+      : []
+  })
+
+  return {
+    result: {
+      suggestions, infoHotspots, hotspotDeletions, hotspotFixes, sceneRenames, sceneSettings,
+      sceneCount: scenes.length, promptVersion: AUTO_LINK_PROMPT_VERSION, model: GEMINI_AUTOLINK_MODEL,
+    },
+    analyses: byScene,
+    failedScenes,
+    sceneCount: scenes.length,
   }
 }
 
@@ -701,307 +873,131 @@ export default async function (fastify: FastifyInstance) {
     const params = parseWithSchema(reply, spaceParamsSchema, (req as any).params)
     if (!params) return
 
-    const apiKey = process.env.GEMINI_API_KEY
-    if (!apiKey) {
-      return reply.code(503).send({
-        statusMessage: 'AI auto-link requires GEMINI_API_KEY to be configured on the server.',
-      })
+    // The API only claims and queues the run. Vision work belongs to the
+    // worker, so closing or refreshing the editor cannot interrupt it.
+    const body = parseWithSchema(reply, autoLinkStartSchema, req.body ?? {})
+    if (!body) return
+    if (!process.env.GEMINI_API_KEY) return reply.code(503).send({ statusMessage: 'AI auto-link requires GEMINI_API_KEY to be configured on the server.' })
+    if (!fastify.redis || !fastify.uploadQueue) return reply.code(503).send({ statusMessage: 'Auto Link background processing is unavailable right now.' })
+
+    const { data: ownedSpace } = await fastify.supabase.from('properties').select('id')
+      .eq('id', params.spaceId).eq('user_id', userId).maybeSingle()
+    if (!ownedSpace) return reply.code(404).send({ statusMessage: 'Space not found.' })
+
+    if (!body.force) {
+      const activeRunId = await fastify.redis.get(autoLinkActiveKey(params.spaceId))
+      const resumable = activeRunId
+        ? await readAutoLinkStatus(fastify.redis, activeRunId)
+        : await readLatestAutoLinkStatus(fastify.redis, params.spaceId)
+      if (resumable && resumable.userId === userId && (activeRunId || !resumable.appliedAt)) {
+        return reply.code(202).send({ runId: resumable.runId, alreadyRunning: activeRunId === resumable.runId, resumed: true })
+      }
     }
 
-    const { data: space } = await fastify.supabase
-      .from('properties')
-      .select('id, title, property_type, location_text')
-      .eq('id', params.spaceId)
-      .eq('user_id', userId)
-      .single()
-    if (!space) return reply.code(404).send({ statusMessage: 'Space not found.' })
+    const { data: scenes, error: sceneError } = await fastify.supabase.from('scenes').select('id')
+      .eq('space_id', params.spaceId).eq('status', 'ready').limit(MAX_SCENES + 1)
+    if (sceneError || !scenes?.length) return reply.code(400).send({ statusMessage: 'No ready scenes found for this tour.' })
+    if (scenes.length < 2) return reply.code(400).send({ statusMessage: 'You need at least 2 ready scenes to auto-link.' })
+    if (scenes.length > MAX_SCENES) return reply.code(400).send({ statusMessage: `This tour has more than ${MAX_SCENES} scenes. Use floor-plan linking, or split it into smaller areas.` })
 
-    const spaceType    = (space.property_type || 'other') as string
-    const spaceTitle   = (space.title          || 'Property') as string
-    const locationText = (space.location_text  || '') as string
+    const runId = randomUUID()
+    if (!await claimAutoLinkRun(fastify.redis, params.spaceId, runId)) {
+      const activeRunId = await fastify.redis.get(autoLinkActiveKey(params.spaceId))
+      if (!activeRunId) return reply.code(409).send({ statusMessage: 'Auto Link is already changing state. Try again.' })
+      return reply.code(202).send({ runId: activeRunId, alreadyRunning: true, resumed: true })
+    }
 
-    const { data: scenes, error: scenesErr } = await fastify.supabase
-      .from('scenes')
-      .select('id, name, thumbnail_url, order_index, captured_at, initial_yaw, initial_pitch, group_name')
-      .eq('space_id', params.spaceId)
-      .eq('status', 'ready')
-      .order('captured_at', { ascending: true, nullsFirst: false })
-      .order('order_index', { ascending: true })
-      .limit(MAX_SCENES + 1)
-
-    if (scenesErr || !scenes?.length)
-      return reply.code(400).send({ statusMessage: 'No ready scenes found for this tour.' })
-    if (scenes.length < 2)
-      return reply.code(400).send({ statusMessage: 'You need at least 2 ready scenes to auto-link.' })
-    if (scenes.length > MAX_SCENES)
-      return reply.code(400).send({
-        statusMessage: `This tour has more than ${MAX_SCENES} scenes. Use floor-plan linking, or split the tour into smaller areas before AI analysis. No scenes were analysed and no credit was used.`,
-      })
-
-    // One auto-link run = one AI request against the plan's monthly allowance
-    let refundAi: () => Promise<void>
+    let refundAi: (() => Promise<void>) | undefined
     try {
       refundAi = await consumeAi(fastify, userId, 'prompts')
-    } catch (err: any) {
-      if (err instanceof AiLimitError) return reply.code(429).send({ statusMessage: err.message })
-      throw err
-    }
-
-    // ── Switch to SSE streaming ────────────────────────────────────────────
-    // Takes over the raw socket so Fastify's onSend hooks don't interfere.
-    // The connection stays alive as long as we write events — Railway never
-    // times out a streaming response that is actively sending data.
-    reply.hijack()
-    const raw = reply.raw
-    const origin = req.headers.origin
-
-    const headers: Record<string, string | number> = {
-      'Content-Type':      'text/event-stream; charset=utf-8',
-      'Cache-Control':     'no-cache, no-transform',
-      'Connection':        'keep-alive',
-      'X-Accel-Buffering': 'no', // disable nginx/Railway proxy buffering
-    }
-
-    if (origin && isOriginAllowed(origin, configuredCorsOrigins)) {
-      headers['Access-Control-Allow-Origin'] = origin
-      headers['Access-Control-Allow-Credentials'] = 'true'
-    }
-
-    raw.writeHead(200, headers)
-
-    let clientGone = false
-    raw.on('close', () => { clientGone = true })
-    raw.on('error', () => { clientGone = true })
-
-    const sendEvent = (event: string, data: object) => {
-      if (clientGone) return
-      try { raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`) }
-      catch { clientGone = true }
-    }
-
-    try {
-      const sceneIds = scenes.map(s => s.id)
-
-      // Fetch ALL existing hotspots across the tour in one query
-      const { data: allHotspots } = await fastify.supabase
-        .from('hotspots')
-        .select('id, scene_id, type, label, yaw, pitch, target_scene_id, content')
-        .in('scene_id', sceneIds)
-
-      // Group hotspots by scene
-      const hotspotsByScene: Record<string, any[]> = {}
-      for (const h of (allHotspots ?? [])) {
-        if (!hotspotsByScene[h.scene_id]) hotspotsByScene[h.scene_id] = []
-        hotspotsByScene[h.scene_id].push(h)
-      }
-
-      // Track which pairs are already linked (for nav dedup)
-      const linkedPairs = new Set<string>(
-        (allHotspots ?? [])
-          .filter((h: any) => h.type === 'scene_link' && h.target_scene_id)
-          .map((h: any) => `${h.scene_id}:${h.target_scene_id}`),
-      )
-
-      // ── Analyse all scenes ─────────────────────────────────────────────────
-      const analyses: Array<{ sceneId: string } & SceneAnalysis> = []
-
-      for (let i = 0; i < scenes.length; i++) {
-        if (clientGone) break
-
-        const scene = scenes[i]
-
-        // Stream progress before analysing each scene so the connection stays
-        // active and the frontend can show which scene is being processed.
-        sendEvent('progress', {
-          sceneIndex: i + 1,
-          total:      scenes.length,
-          sceneName:  scene.name || `Scene ${i + 1}`,
-        })
-
-        if (!scene.thumbnail_url) {
-          analyses.push({ sceneId: scene.id, ...EMPTY_ANALYSIS, model_used: 'none' })
-          continue
-        }
-
-        const existing = (hotspotsByScene[scene.id] ?? []).map((h: any) => ({
-          id:    h.id,
-          type:  h.type,
-          label: h.label || (h.type === 'scene_link' ? 'Navigation' : 'Info'),
-          yaw:   Number(h.yaw   || 0),
-          pitch: Number(h.pitch || 0),
-        }))
-
-        const context = buildSceneContext({
-          spaceTitle,
-          spaceType,
-          locationText,
-          totalScenes:      scenes.length,
-          sceneIndex:       i,
-          sceneName:        scene.name || `Scene ${i + 1}`,
-          sceneGroup:       scene.group_name || null,
-          prevSceneName:    i > 0               ? (scenes[i - 1].name || null) : null,
-          nextSceneName:    i < scenes.length-1 ? (scenes[i + 1].name || null) : null,
-          allSceneNames:    scenes.map((s, k) => cleanText(s.name, 60).replace(/["<>]/g, '') || `Scene ${k + 1}`),
-          existingHotspots: existing,
-        })
-
-        try {
-          const result = await callGemini(scene.thumbnail_url, context, apiKey, new Set(existing.map(h => h.id)))
-          analyses.push({ sceneId: scene.id, ...result })
-          fastify.log.info({
-            sceneId:      scene.id,
-            room_type:    result.room_type,
-            new_name:     result.new_name,
-            doorways:     result.doorways.length,
-            info_hs:      result.info_hotspots.length,
-            remove_count: result.remove_ids.length,
-            fix_count:    result.fixes.length,
-            model_used:   result.model_used,
-          }, '[autolink] scene analysed')
-        } catch (err: any) {
-          fastify.log.warn({ err: err.message, sceneId: scene.id }, '[autolink] scene analysis failed')
-          analyses.push({ sceneId: scene.id, ...EMPTY_ANALYSIS, model_used: 'error' })
-        }
-
-        if (i < scenes.length - 1) await new Promise(r => setTimeout(r, 250))
-      }
-
-    // Nothing came back at all (quota/outage) — don't charge the run
-    if (analyses.every(a => a.model_used === 'error' || a.model_used === 'none')) await refundAi().catch(() => {})
-
-    const byId = Object.fromEntries(analyses.map(a => [a.sceneId, a]))
-
-    // ── Navigation hotspot suggestions ─────────────────────────────────────
-    // Every walkable doorway is linked to the scene it leads to (see autoLinkPlan.ts),
-    // so scenes get one arrow per opening instead of only next/previous.
-    const planned = planNavLinks(
-      scenes.map(s => ({
-        id: s.id, name: s.name || '',
-        roomType: byId[s.id]?.room_type && byId[s.id].room_type !== 'room' ? byId[s.id].room_type : undefined,
-        newName:  byId[s.id]?.new_name || undefined,
-      })),
-      Object.fromEntries(analyses.map(a => [a.sceneId, a.doorways])),
-      linkedPairs,
-      interiorZones((allHotspots ?? []) as LinkRow[]),   // car interiors: no floor arrows in/out
-    )
-    const suggestions = planned.map(presentSuggestion)
-
-    // ── Info hotspot suggestions ────────────────────────────────────────────
-    const infoHotspots = analyses.flatMap(a => {
-      const scene = scenes.find(s => s.id === a.sceneId)
-      return (a.info_hotspots ?? []).map((h, i) => ({
-        _id:        `ih_${a.sceneId}_${i}`,
-        sceneId:    a.sceneId,
-        sceneName:  scene?.name || '',
-        yaw:        parseFloat(pctToYawRad(h.position_pct).toFixed(4)),
-        pitch:      parseFloat((h.pitch_deg * DEG_TO_RAD).toFixed(4)),
-        label:      h.label,
-        description: h.description || '',
-        category:   h.category,
-        icon:       INFO_ICON[h.category],
-        scale:      scaleFor(h.size_deg, 'info'),
-        labelBold:  h.category === 'highlight',
-      }))
-    })
-
-    // ── Fixes to existing hotspots (move / relabel) ─────────────────────────
-    const MIN_MOVE_RAD = 3 * DEG_TO_RAD   // smaller nudges aren't worth a review row
-    const hotspotFixes = analyses.flatMap(a =>
-      a.fixes.flatMap(f => {
-        const h = (allHotspots ?? []).find((x: any) => x.id === f.id) as any
-        if (!h) return []
-        const fix: Record<string, any> = {}
-        if (f.position_pct != null && f.pitch_deg != null) {
-          const yaw   = pctToYawRad(f.position_pct)
-          const pitch = f.pitch_deg * DEG_TO_RAD
-          const moved = Math.hypot(angularDist(yaw, Number(h.yaw || 0)), pitch - Number(h.pitch || 0))
-          if (moved >= MIN_MOVE_RAD) {
-            fix.yaw     = parseFloat(yaw.toFixed(4))
-            fix.pitch   = parseFloat(pitch.toFixed(4))
-            fix.moveDeg = Math.round(moved / DEG_TO_RAD)
-          }
-        }
-        if (f.label && f.label !== (h.label || '')) fix.newLabel = f.label
-        if (!Object.keys(fix).length) return []
-        return [{
-          _id:       `fix_${f.id}`,
-          hotspotId: f.id,
-          sceneId:   h.scene_id,
-          sceneName: scenes.find(s => s.id === h.scene_id)?.name || '',
-          label:     h.label || (h.type === 'scene_link' ? 'Navigation' : 'Info'),
-          type:      h.type,
-          ...fix,
-        }]
-      }),
-    )
-
-    // ── Scene settings: opening view + category ─────────────────────────────
-    // Only fills what the owner hasn't set, so a hand-picked start view is never overridden.
-    const sceneSettings = scenes.flatMap(s => {
-      const a = byId[s.id]
-      if (!a) return []
-      const setting: Record<string, any> = {}
-      const hasStartView = Number(s.initial_yaw || 0) !== 0 || Number(s.initial_pitch || 0) !== 0
-      if (!hasStartView && a.start_view_pct != null) {
-        // scenes.initial_yaw is stored in DEGREES (see viewora-app domain/scene resolveStartView)
-        const yawDeg = Math.round(pctToYawRad(a.start_view_pct) / DEG_TO_RAD)
-        if (yawDeg !== 0) setting.initialYawDeg = yawDeg
-      }
-      if (!s.group_name && a.group && a.group.toLowerCase() !== 'other') setting.group = a.group
-      if (!Object.keys(setting).length) return []
-      return [{ _id: `set_${s.id}`, sceneId: s.id, sceneName: s.name || '', ...setting }]
-    })
-
-    // ── Hotspot deletion suggestions ────────────────────────────────────────
-    // Collect all AI-flagged hotspot IDs and attach scene + label for UI display
-    const hotspotDeletions = analyses.flatMap(a =>
-      (a.remove_ids ?? []).flatMap(id => {
-        const h = (allHotspots ?? []).find((x: any) => x.id === id) as any
-        if (!h) return []
-        const scene = scenes.find(s => s.id === h.scene_id)
-        return [{
-          _id:       `del_${id}`,
-          hotspotId: id,
-          sceneId:   h.scene_id,
-          sceneName: scene?.name || '',
-          label:     h.label || 'Unlabelled hotspot',
-          type:      h.type,
-        }]
-      }),
-    )
-
-    // ── Scene rename suggestions ────────────────────────────────────────────
-    const sceneRenames = scenes.flatMap(s => {
-      const analysis = byId[s.id]
-      if (!analysis) return []
-      const currentNorm   = (s.name || '').toLowerCase().trim()
-      const suggestedRaw  = analysis.new_name || analysis.room_type
-      const suggested     = titleCase(suggestedRaw)
-      const suggestedNorm = suggested.toLowerCase()
-      if (!suggestedRaw || suggestedRaw === 'room' || suggestedNorm === currentNorm) return []
-      const isGeneric = /^scene\s+\d+$/i.test(s.name || '')
-      if (isGeneric || analysis.new_name) {
-        return [{ sceneId: s.id, currentName: s.name, suggestedName: suggested }]
-      }
-      return []
-    })
-
-      sendEvent('complete', {
-        suggestions,
-        infoHotspots,
-        hotspotDeletions,
-        hotspotFixes,
-        sceneRenames,
-        sceneSettings,
-        sceneCount: scenes.length,
-        promptVersion: AUTO_LINK_PROMPT_VERSION,
-        model: GEMINI_AUTOLINK_MODEL,
+      await writeAutoLinkStatus(fastify.redis, runId, {
+        spaceId: params.spaceId, userId, stage: 'queued', total: scenes.length,
+        completed: 0, failed: 0, progress: 0, message: 'Auto Link is queued…',
+      })
+      await fastify.uploadQueue.add('auto-link-tour', { runId, spaceId: params.spaceId, userId }, {
+        jobId: `auto-link-${runId}`, attempts: 2, backoff: { type: 'exponential', delay: 10_000 },
       })
     } catch (err: any) {
-      fastify.log.error({ err: err.message }, '[autolink] fatal error during SSE stream')
-      sendEvent('error', { message: err.message || 'Analysis failed unexpectedly.' })
-    } finally {
-      raw.end()
+      await Promise.all([
+        releaseAutoLinkRun(fastify.redis, params.spaceId, runId),
+        fastify.redis.del(autoLinkStatusKey(runId)),
+        refundAi?.(),
+      ]).catch(() => {})
+      if (err instanceof AiLimitError) return reply.code(429).send({ statusMessage: err.message })
+      fastify.log.error({ err, spaceId: params.spaceId }, 'Could not queue Auto Link')
+      return reply.code(503).send({ statusMessage: 'Could not start Auto Link. No AI request was used.' })
     }
+  return reply.code(202).send({ runId, alreadyRunning: false, resumed: false })
+
+  })
+
+  fastify.get('/spaces/:spaceId/auto-link/:runId', {
+    preHandler: [fastify.authenticate],
+    config: { rateLimit: { max: 120, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const params = parseWithSchema(reply, autoLinkRunParamsSchema, (req as any).params)
+    if (!params) return
+    if (!fastify.redis) return reply.code(503).send({ statusMessage: 'Auto Link status is unavailable right now.' })
+    const status = await readAutoLinkStatus(fastify.redis, params.runId)
+    if (!status || status.spaceId !== params.spaceId || status.userId !== (req.user as any).sub) {
+      return reply.code(404).send({ statusMessage: 'Auto Link run not found.' })
+    }
+    const { userId: _privateUserId, ...safeStatus } = status
+    return reply.send(safeStatus)
+  })
+
+  fastify.post('/spaces/:spaceId/auto-link/:runId/retry', {
+    preHandler: [fastify.authenticate],
+    config: { rateLimit: { max: 6, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const params = parseWithSchema(reply, autoLinkRunParamsSchema, (req as any).params)
+    if (!params) return
+    const userId = (req.user as any).sub
+    if (!fastify.redis || !fastify.uploadQueue) return reply.code(503).send({ statusMessage: 'Auto Link background processing is unavailable right now.' })
+    const status = await readAutoLinkStatus(fastify.redis, params.runId)
+    if (!status || status.spaceId !== params.spaceId || status.userId !== userId) return reply.code(404).send({ statusMessage: 'Auto Link run not found.' })
+    const failedSceneIds = (status.failedScenes ?? []).map(scene => scene.sceneId)
+    if (!failedSceneIds.length) return reply.code(400).send({ statusMessage: 'There are no failed scenes to retry.' })
+    if (!await claimAutoLinkRun(fastify.redis, params.spaceId, params.runId)) {
+      return reply.code(409).send({ statusMessage: 'Auto Link is already processing this tour.' })
+    }
+    try {
+      await writeAutoLinkStatus(fastify.redis, params.runId, {
+        spaceId: params.spaceId, userId, stage: 'queued', currentScene: undefined,
+        message: `Retrying ${failedSceneIds.length} failed scene${failedSceneIds.length === 1 ? '' : 's'}…`,
+      })
+      await fastify.uploadQueue.add('auto-link-tour', {
+        runId: params.runId, spaceId: params.spaceId, userId, onlySceneIds: failedSceneIds, retryFailed: true,
+      }, {
+        jobId: `auto-link-retry-${params.runId}-${Date.now()}`, attempts: 2,
+        backoff: { type: 'exponential', delay: 10_000 },
+      })
+      return reply.code(202).send({ runId: params.runId, retried: failedSceneIds.length })
+    } catch (err) {
+      await releaseAutoLinkRun(fastify.redis, params.spaceId, params.runId).catch(() => {})
+      await writeAutoLinkStatus(fastify.redis, params.runId, {
+        spaceId: params.spaceId, userId, stage: status.stage,
+        message: 'Could not queue the retry. Your previous suggestions are still available.',
+      }).catch(() => {})
+      return reply.code(503).send({ statusMessage: 'Could not retry the failed scenes.' })
+    }
+  })
+
+  fastify.post('/spaces/:spaceId/auto-link/:runId/applied', {
+    preHandler: [fastify.authenticate],
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const params = parseWithSchema(reply, autoLinkRunParamsSchema, (req as any).params)
+    if (!params) return
+    const userId = (req.user as any).sub
+    if (!fastify.redis) return reply.code(503).send({ statusMessage: 'Auto Link status is unavailable right now.' })
+    const status = await readAutoLinkStatus(fastify.redis, params.runId)
+    if (!status || status.spaceId !== params.spaceId || status.userId !== userId) return reply.code(404).send({ statusMessage: 'Auto Link run not found.' })
+    if (status.stage !== 'ready' && status.stage !== 'partial') return reply.code(409).send({ statusMessage: 'Auto Link is not ready to apply.' })
+    await writeAutoLinkStatus(fastify.redis, params.runId, {
+      spaceId: params.spaceId, userId, stage: status.stage, appliedAt: new Date().toISOString(),
+      message: status.message,
+    })
+    return reply.send({ applied: true })
   })
 }

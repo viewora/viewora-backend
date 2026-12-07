@@ -176,3 +176,32 @@ test('auto-link walks the walkway past the car, and links seats only to each oth
   assert.ok(pairs.includes('aR>aF'), 'rear seats back to front seats')
   assert.ok(!pairs.some(p => p.startsWith('aF>w') || p.startsWith('aR>w')), 'no arrow from the seats onto the walkway')
 })
+
+test('multiple vehicle interiors remain separate from each other and the showroom walk', () => {
+  const manyCars: PlanScene[] = [
+    { id: 'w1', name: 'Showroom Left' },
+    { id: 'aF', name: 'Car A Front' }, { id: 'aR', name: 'Car A Rear' },
+    { id: 'w2', name: 'Showroom Right' },
+    { id: 'bF', name: 'Car B Front' }, { id: 'bR', name: 'Car B Rear' },
+    { id: 'w3', name: 'Showroom Exit' },
+  ]
+  const rows = [
+    { scene_id: 'w1', type: 'scene_link', target_scene_id: 'aF', content: { link_style: 'interior' } },
+    { scene_id: 'aF', type: 'scene_link', target_scene_id: 'aR', content: {} },
+    { scene_id: 'w2', type: 'scene_link', target_scene_id: 'bF', content: { link_style: 'interior' } },
+    { scene_id: 'bF', type: 'scene_link', target_scene_id: 'bR', content: {} },
+  ]
+  const zones = interiorZones(rows)
+  assert.equal(zones.get('aF'), 'aF')
+  assert.equal(zones.get('aR'), 'aF')
+  assert.equal(zones.get('bF'), 'bF')
+  assert.equal(zones.get('bR'), 'bF')
+  const out = planNavLinks(manyCars, {}, new Set(rows.map(r => `${r.scene_id}:${r.target_scene_id}`)), zones)
+  for (const suggestion of out) {
+    assert.equal(zones.get(suggestion.fromSceneId) ?? '', zones.get(suggestion.toSceneId) ?? '')
+  }
+  assert.ok(out.some(s => s.fromSceneId === 'w1' && s.toSceneId === 'w2'))
+  assert.ok(out.some(s => s.fromSceneId === 'w2' && s.toSceneId === 'w3'))
+  assert.ok(out.some(s => s.fromSceneId === 'aR' && s.toSceneId === 'aF'))
+  assert.ok(out.some(s => s.fromSceneId === 'bR' && s.toSceneId === 'bF'))
+})

@@ -85,6 +85,16 @@ export async function consumeAi(fastify: FastifyInstance, userId: string, kind: 
   if (data === -1) throw new AiLimitError(kind, limit ?? 0, limits.quota.plan.name || 'Free')
 
   return async () => {
-    await fastify.supabase.rpc('refund_ai_usage', { p_user: userId, p_period: period, p_kind: kind })
+    await refundAiUsage(fastify, userId, kind, period)
   }
+}
+
+/** Worker-safe counterpart to the closure returned by consumeAi. */
+export async function refundAiUsage(
+  fastify: FastifyInstance,
+  userId: string,
+  kind: AiKind,
+  period = currentPeriod(),
+): Promise<void> {
+  await fastify.supabase.rpc('refund_ai_usage', { p_user: userId, p_period: period, p_kind: kind })
 }

@@ -24,6 +24,15 @@ import { expireStaleSubscriptions } from './utils/subscription-expiry.js'
 import { initSentry } from './utils/sentry.js'
 import { analyseMapScene } from './utils/mapIntelligence.js'
 import { PURGE_SCENE_JOB, purgeDeletedScene, type PurgeSceneData } from './utils/sceneTrash.js'
+import { runAutoLinkAnalysis, type AutoLinkAnalysisRow } from './routes/autolink.js'
+import {
+  readAutoLinkCheckpoint,
+  readAutoLinkStatus,
+  releaseAutoLinkRun,
+  writeAutoLinkCheckpoint,
+  writeAutoLinkStatus,
+} from './utils/autoLinkJob.js'
+import { refundAiUsage } from './utils/aiUsage.js'
 import {
   readPanoramaQualityStatus,
   releasePanoramaQuality,
@@ -133,6 +142,100 @@ async function processUploadJob(job: any) {
           : 'A processing step failed. Retrying automatically…',
       }).catch(() => {})
       if (finalAttempt) await releasePanoramaQuality(redis, sceneId, variant).catch(() => {})
+      throw err
+    }
+    return
+  }
+
+  if (job.name === 'auto-link-tour') {
+    const { runId, spaceId, userId, onlySceneIds } = job.data as {
+      runId: string; spaceId: string; userId: string; onlySceneIds?: string[]
+    }
+    const apiKey = process.env.GEMINI_API_KEY
+    const current = await readAutoLinkStatus(redis, runId)
+    if (!current || current.spaceId !== spaceId || current.userId !== userId) return
+    const finalAttempt = job.attemptsMade + 1 >= (job.opts?.attempts ?? 1)
+    if (!apiKey) {
+      if (current.completed === 0 && !current.refunded) await refundAiUsage(fastify, userId, 'prompts').catch(() => {})
+      await writeAutoLinkStatus(redis, runId, {
+        spaceId, userId, stage: 'failed', refunded: current.completed === 0 || current.refunded,
+        message: 'Gemini is not configured on the worker.',
+      })
+      await releaseAutoLinkRun(redis, spaceId, runId)
+      return
+    }
+
+    let latestScene = current.currentScene
+    try {
+      await writeAutoLinkStatus(redis, runId, {
+        spaceId, userId, stage: 'analysing', message: onlySceneIds?.length
+          ? `Retrying ${onlySceneIds.length} failed scene${onlySceneIds.length === 1 ? '' : 's'}…`
+          : 'Starting doorway analysis…',
+      })
+      const previous = await readAutoLinkCheckpoint<AutoLinkAnalysisRow>(redis, runId)
+      const output = await runAutoLinkAnalysis(fastify, {
+        spaceId, apiKey, previous, onlySceneIds,
+        onProgress: async value => {
+          latestScene = value.sceneName
+          await writeAutoLinkStatus(redis, runId, {
+            spaceId, userId, stage: 'analysing', total: value.total,
+            completed: value.completed, failed: value.failed,
+            progress: ((value.completed + value.failed) / Math.max(1, value.total)) * 100,
+            currentScene: value.sceneName,
+            message: `Analysing scene ${value.sceneIndex} of ${value.total} — ${value.sceneName}`,
+          })
+        },
+        onCheckpoint: async analyses => {
+          await writeAutoLinkCheckpoint(redis, runId, analyses)
+          const rows = Object.values(analyses)
+          const completed = rows.filter(row => row.model_used !== 'error' && row.model_used !== 'none').length
+          const retrying = new Set(onlySceneIds ?? [])
+          const failed = rows.filter(row =>
+            (row.model_used === 'error' || row.model_used === 'none') && !retrying.has(row.sceneId)).length
+          await writeAutoLinkStatus(redis, runId, {
+            spaceId, userId, stage: 'analysing', total: current.total,
+            completed, failed, progress: ((completed + failed) / Math.max(1, current.total)) * 100,
+            currentScene: latestScene,
+            message: `${completed} of ${current.total} scenes analysed${failed ? ` · ${failed} need retry` : ''}`,
+          })
+        },
+      })
+      const successful = output.sceneCount - output.failedScenes.length
+      let refunded = current.refunded
+      if (successful === 0 && !refunded) {
+        await refundAiUsage(fastify, userId, 'prompts').catch(() => {})
+        refunded = true
+      }
+      await writeAutoLinkStatus(redis, runId, {
+        spaceId, userId,
+        stage: successful === 0 ? 'failed' : output.failedScenes.length ? 'partial' : 'ready',
+        total: output.sceneCount, completed: successful, failed: output.failedScenes.length,
+        progress: 100, currentScene: undefined, result: output.result,
+        failedScenes: output.failedScenes, refunded,
+        message: successful === 0
+          ? 'No scenes could be analysed. Your AI request was returned.'
+          : output.failedScenes.length
+            ? `${successful} scenes are ready; ${output.failedScenes.length} need retry.`
+            : `All ${successful} scenes are analysed and ready to review.`,
+      })
+      await releaseAutoLinkRun(redis, spaceId, runId)
+    } catch (err: any) {
+      if (finalAttempt) {
+        const latest = await readAutoLinkStatus(redis, runId)
+        const shouldRefund = (latest?.completed ?? current.completed) === 0 && !latest?.refunded
+        if (shouldRefund) await refundAiUsage(fastify, userId, 'prompts').catch(() => {})
+        await writeAutoLinkStatus(redis, runId, {
+          spaceId, userId, stage: 'failed', refunded: shouldRefund || latest?.refunded,
+          message: shouldRefund
+            ? 'Auto Link stopped unexpectedly. Your AI request was returned; try again.'
+            : 'Retry stopped unexpectedly. Your earlier suggestions are still saved.',
+        }).catch(() => {})
+        await releaseAutoLinkRun(redis, spaceId, runId).catch(() => {})
+      } else {
+        await writeAutoLinkStatus(redis, runId, {
+          spaceId, userId, stage: 'queued', message: 'Auto Link was interrupted and will retry automatically…',
+        }).catch(() => {})
+      }
       throw err
     }
     return
