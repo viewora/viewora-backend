@@ -4,6 +4,7 @@ import { parseWithSchema } from '../utils/validation.js'
 import { invalidateSpaceCache, invalidateTourCache, purgeSceneTiles } from '../utils/cache.js'
 import { checkUserQuota, canCreateScene, quotaLimitMessage } from '../utils/quotas.js'
 import { recoverStuckScenes } from '../utils/sceneRecovery.js'
+import { saveSceneOrder } from '../utils/sceneOrder.js'
 import { PURGE_SCENE_JOB, TRASH_GRACE_MS, purgeDeletedScene, purgeJobId, restoreSceneRows, snapshotScene, type PurgeSceneData } from '../utils/sceneTrash.js'
 
 // ── Param schemas ─────────────────────────────────────────────
@@ -64,42 +65,13 @@ export default async function scenesRoutes(fastify: FastifyInstance) {
     const body = parseWithSchema(reply, SceneOrderBodySchema, req.body)
     if (!body) return
 
-    const [{ data: space }, { data: current, error: listError }] = await Promise.all([
-      fastify.supabase.from('properties').select('id').eq('id', params.spaceId).eq('user_id', userId).maybeSingle(),
-      fastify.supabase.from('scenes').select('id, order_index').eq('space_id', params.spaceId).order('order_index', { ascending: true }),
-    ])
+    const { data: space } = await fastify.supabase
+      .from('properties').select('id').eq('id', params.spaceId).eq('user_id', userId).maybeSingle()
     if (!space) return reply.code(404).send({ statusMessage: 'Space not found' })
-    if (listError || !current) {
-      fastify.log.error(listError)
-      return reply.code(500).send({ statusMessage: 'Failed to load scenes' })
-    }
 
-    // Requested order first (ids from other spaces ignored), then any scene the
-    // editor didn't know about yet (e.g. added from another tab), in their order.
-    const inSpace = new Set(current.map(s => s.id))
-    const requested = [...new Set(body.scene_ids)].filter(id => inSpace.has(id))
-    const requestedSet = new Set(requested)
-    const finalIds = [...requested, ...current.filter(s => !requestedSet.has(s.id)).map(s => s.id)]
-
-    const was = new Map(current.map(s => [s.id, s.order_index as number]))
-    const moves = finalIds.map((id, index) => ({ id, index })).filter(m => was.get(m.id) !== m.index)
-    if (!moves.length) return reply.send({ updated: 0 })
-
-    const base = Math.max(-1, ...current.map(s => s.order_index as number)) + 1
-    const runPhase = async (indexOf: (m: { id: string; index: number }, i: number) => number) => {
-      for (let i = 0; i < moves.length; i += 25) {
-        const chunk = moves.slice(i, i + 25)
-        const results = await Promise.all(chunk.map((m, j) =>
-          fastify.supabase.from('scenes').update({ order_index: indexOf(m, i + j) }).eq('id', m.id).eq('space_id', params.spaceId),
-        ))
-        const failed = results.find(r => r.error)
-        if (failed) throw failed.error
-      }
-    }
-
+    let updated = 0
     try {
-      await runPhase((_m, i) => base + i)
-      await runPhase(m => m.index)
+      updated = await saveSceneOrder(fastify, params.spaceId, body.scene_ids)
     } catch (err) {
       fastify.log.error(err)
       return reply.code(500).send({ statusMessage: 'Failed to save scene order' })
@@ -107,7 +79,7 @@ export default async function scenesRoutes(fastify: FastifyInstance) {
       await invalidateSpaceCache(fastify, params.spaceId)
     }
 
-    return reply.send({ updated: moves.length })
+    return reply.send({ updated })
   })
 
   // ── LIST SCENES FOR A SPACE ────────────────────────────────
