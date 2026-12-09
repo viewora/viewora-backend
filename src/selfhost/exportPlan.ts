@@ -14,6 +14,8 @@ export interface PlanFile {
 export interface PlayerRelease {
   version: string
   built_on: string
+  /** Public keys this player can check (release.json). Missing on hand-made test releases. */
+  key_ids?: string[]
   files: Array<{ path: string; size: number; sha256: string }>
 }
 

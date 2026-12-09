@@ -352,3 +352,29 @@ test('the public price list shows labels and amounts only, and needs no login', 
   for (const p of prices) assert.deepEqual(Object.keys(p).sort(), ['amount_kes', 'amount_usd_cents', 'key', 'label', 'note', 'unit'])
   await f.close()
 })
+
+test('after a key rotation, exports only use players that can read the new key', async () => {
+  const { buildPlan } = await import('../selfhost/service.js')
+  const key2 = parseSigningKey(generateSigningKey('k2').env)!
+  const mem = memorySelfHostStore({
+    spaces: [{ user_id: OWNER, id: SPACE, slug: 'acme-house', title: 'Acme House', is_published: true }],
+    owners: [{ id: OWNER, email: 'owner@acme.co.ke', full_name: 'Owner', company_name: 'Acme' }],
+  })
+  const rel = (version: string, built_on: string, key_ids: string[]) =>
+    ({ version, built_on, key_ids, base_url: `https://app.test/self-host/player/${version}/`, files: [{ path: 'viewora-player.js', size: 1, sha256: 'a'.repeat(64) }] })
+  const releases = [rel('1.2.0', '2027-06-01', ['k1', 'k2']), rel('1.1.0', '2027-01-10', ['k1']), rel('1.0.0', '2026-12-09', ['k1'])]
+  const deps = { store: mem.store, mediaOrigins: [MEDIA], signingKey: () => key2, loadTour: async () => sampleTour(), loadReleases: async () => releases }
+  const base = { customer_name: 'Acme', contact_email: null, owner_user_id: OWNER, tier: 'static' as const, domains: ['acme.co.ke'], space_ids: [SPACE], white_label: false, leads_mode: 'off' as const, leads_endpoint: null, leads_email: null, sync_token_prefix: null, sync_token_hash: null, notes: null }
+
+  // Updates run past the first k2 player: they get it.
+  const current = await mem.store.insertLicense({ ...base, updates_until: '2027-12-31' })
+  assert.equal((await buildPlan(deps, current, SPACE, 'staff')).player.version, '1.2.0')
+
+  // Updates ended before any k2 player: refuse clearly instead of shipping a license their player can't read.
+  const ended = await mem.store.insertLicense({ ...base, updates_until: '2027-02-01' })
+  await assert.rejects(buildPlan(deps, ended, SPACE, 'staff'), (e: any) => e.code === 'PLAYER_NEEDS_UPDATE')
+
+  // No release knows the key at all: staff are told to build one.
+  const noKeyDeps = { ...deps, loadReleases: async () => releases.slice(1) }
+  await assert.rejects(buildPlan(noKeyDeps, current, SPACE, 'staff'), (e: any) => e.code === 'NO_PLAYER_FOR_KEY')
+})

@@ -54,9 +54,21 @@ export async function buildPlan(deps: SelfHostDeps, row: LicenseRow, spaceId: st
   const tour = await deps.loadTour(owned.slug || owned.id)
   if (!tour?.space || tour.space.id !== spaceId) throw new SelfHostError(409, 'TOUR_UNAVAILABLE', 'The published tour could not be read. Try again in a minute.')
 
-  const releases = await deps.loadReleases()
+  // Only players that can check the current signing key: after a key rotation an older
+  // player would show the badge on a license it cannot read.
+  const kid = deps.signingKey()?.kid
+  const all = await deps.loadReleases()
+  const releases = all.filter(r => !r.key_ids || !kid || r.key_ids.includes(kid))
+  if (all.length && !releases.length) {
+    throw new SelfHostError(503, 'NO_PLAYER_FOR_KEY', `No player release can check signing key ${kid}. Build a release with that key first.`)
+  }
   const picked = pickRelease(releases, row.updates_until)
   if (!picked) throw new SelfHostError(503, 'NO_PLAYER_RELEASE', 'No player release is available yet. Ask Viewora support.')
+  if (!picked.covered && all.some(r => r.built_on <= row.updates_until)) {
+    // Their entitled players predate the current key. Extending updates_until to the first
+    // release with the key fixes it; see docs/self-hosting/runbook.md, "Rotating the key".
+    throw new SelfHostError(409, 'PLAYER_NEEDS_UPDATE', "The player this license covers cannot read licenses signed with Viewora's current key. Ask Viewora support: we will update it at no charge.")
+  }
 
   const license = signedLicenseFor(deps, row)
   const { tour: localTour, media, external } = rewriteTour(tour, deps.mediaOrigins)
