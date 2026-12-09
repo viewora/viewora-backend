@@ -189,7 +189,7 @@ async function app() {
   await f.register(selfHostRoutes, { prefix: '/self-host', store: mem.store, deps })
   await f.register(selfHostAdmin, { prefix: '/admin/self-host', store: mem.store, deps, now: () => new Date('2026-12-09T10:00:00Z') })
   await f.ready()
-  const admin = { authorization: 'Bearer test-admin-secret' }
+  const admin = { authorization: 'Bearer test-admin-secret', 'x-admin-id': '0f0f0f0f-0000-4000-8000-000000000001' }
   return { f, mem, admin, publicRaw: signing.publicRaw }
 }
 

@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { requireAdmin, auditLog } from './admin.js'
+import { staffGuard } from '../utils/staffRoles.js'
 import { parseWithSchema } from '../utils/validation.js'
 import { invalidateSpaceCache, invalidateTourCache, purgeSceneTiles } from '../utils/cache.js'
 import { checkUserQuota, quotaLimitMessage } from '../utils/quotas.js'
@@ -32,8 +33,11 @@ function startOf(options: any, sceneIds: string[]): string | null {
 const toursQuery = z.object({ search: z.string().trim().max(100).optional() })
 
 export default async function adminScenesRoutes(fastify: FastifyInstance) {
+  const guard = staffGuard(fastify)
   fastify.addHook('preHandler', async (request, reply) => {
     await requireAdmin(fastify, request, reply)
+    if (reply.sent) return
+    await guard(request, reply)
   })
 
   // Scenes of a tour, in order, with what links to what

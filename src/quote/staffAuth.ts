@@ -14,28 +14,30 @@ export type Permission = 'leads:read' | 'leads:write' | 'quotes:write' | 'quotes
   | 'jobs:read' | 'jobs:write' | 'payments:write' | 'jobs:export' | 'settings:write' | 'templates:write'
   | 'partners:write' | 'commission:read' | 'reports:read' | 'tours:deliver' | 'tours:undo' | 'leads:delete'
 
+// Developers get nothing here: quote work is customers' personal data.
+// Capture and editing teams can read jobs (address, schedule) but not change prices.
 export const PERMISSIONS: Record<Permission, StaffRole[]> = {
-  'leads:read': ['admin', 'sales', 'viewer'],
-  'leads:write': ['admin', 'sales'],
-  'quotes:write': ['admin', 'sales'],
+  'leads:read': ['admin', 'operations', 'sales', 'finance', 'viewer'],
+  'leads:write': ['admin', 'operations', 'sales'],
+  'quotes:write': ['admin', 'operations', 'sales'],
   'quotes:approve': ['admin'],
-  'rates:read': ['admin', 'sales', 'viewer'],
+  'rates:read': ['admin', 'operations', 'sales', 'finance', 'viewer'],
   'rates:write': ['admin'],
-  'jobs:read': ['admin', 'sales', 'viewer'],
-  'jobs:write': ['admin', 'sales'],
-  // Recording money by hand and exporting the tracker are admin-only
-  'payments:write': ['admin'],
-  'jobs:export': ['admin'],
+  'jobs:read': ['admin', 'operations', 'sales', 'finance', 'capture', 'editor', 'viewer'],
+  'jobs:write': ['admin', 'operations', 'sales'],
+  // Recording money by hand and exporting the tracker: admin and finance
+  'payments:write': ['admin', 'finance'],
+  'jobs:export': ['admin', 'finance'],
   'settings:write': ['admin'],
   // Wording clients receive
   'templates:write': ['admin'],
   // Partner terms and what they are owed
   'partners:write': ['admin'],
-  'commission:read': ['admin'],
+  'commission:read': ['admin', 'finance'],
   // Funnel and win rates: counts only, no personal data
-  'reports:read': ['admin', 'sales', 'viewer'],
+  'reports:read': ['admin', 'operations', 'sales', 'finance', 'viewer'],
   // Sending a finished tour to the client; moving one back is admin-only
-  'tours:deliver': ['admin', 'sales'],
+  'tours:deliver': ['admin', 'operations', 'sales', 'editor'],
   'tours:undo': ['admin'],
   // Deleting a person's details cannot be undone (owner's decision: admins only)
   'leads:delete': ['admin'],

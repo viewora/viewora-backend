@@ -28,6 +28,7 @@ import profileRoutes from './routes/profile.js'
 import maintenanceRoutes from './routes/maintenance.js'
 import adminRoutes from './routes/admin.js'
 import adminScenesRoutes from './routes/adminScenes.js'
+import adminStaffRoutes from './routes/adminStaff.js'
 import scenesRoutes from './routes/scenes.js'
 import sceneReplaceRoutes from './routes/sceneReplace.js'
 import hotspotsRoutes from './routes/hotspots.js'
@@ -407,6 +408,7 @@ fastify.register(profileRoutes, { prefix: '/profile' })
 fastify.register(maintenanceRoutes, { prefix: '/maintenance' })
 fastify.register(adminRoutes, { prefix: '/admin' })
 fastify.register(adminScenesRoutes, { prefix: '/admin' })
+fastify.register(adminStaffRoutes, { prefix: '/admin' })
 fastify.register(scenesRoutes)
 fastify.register(sceneReplaceRoutes)
 fastify.register(hotspotsRoutes)

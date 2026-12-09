@@ -18,6 +18,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { requireAdmin, auditLog } from './admin.js'
+import { staffGuard } from '../utils/staffRoles.js'
 import { parseWithSchema } from '../utils/validation.js'
 import { generateSyncToken, normaliseDomain, verifyLicenseFile, type LicenseFile } from '../selfhost/license.js'
 import { buildPlan, defaultDeps, licensePayloadOf, signedLicenseFor, type SelfHostDeps } from '../selfhost/service.js'
@@ -109,8 +110,11 @@ function staffLicense(row: LicenseRow) {
 }
 
 export default async function selfHostAdmin(fastify: FastifyInstance, opts: SelfHostAdminOptions = {}) {
+  const guard = staffGuard(fastify, 'selfhost:manage')
   fastify.addHook('preHandler', async (request, reply) => {
     await requireAdmin(fastify, request, reply)
+    if (reply.sent) return
+    await guard(request, reply)
   })
   const store = opts.store ?? supabaseSelfHostStore(fastify)
   const deps: SelfHostDeps = { ...defaultDeps(fastify, store), ...opts.deps, store }

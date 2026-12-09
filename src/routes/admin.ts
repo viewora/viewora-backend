@@ -7,6 +7,8 @@ import { sendWelcomeEmail } from '../email/index.js'
 import { DeleteObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3'
 
 // ── Auth middleware ────────────────────────────────────────────────────────────
+import { staffGuard } from '../utils/staffRoles.js'
+
 export async function requireAdmin(fastify: FastifyInstance, request: any, reply: any) {
   const adminSecret = process.env.ADMIN_SECRET
   if (!adminSecret) return reply.code(401).send({ statusMessage: 'Admin secret not configured' })
@@ -44,8 +46,11 @@ export async function auditLog(
 }
 
 export default async function (fastify: FastifyInstance) {
+  const guard = staffGuard(fastify)
   fastify.addHook('preHandler', async (request, reply) => {
     await requireAdmin(fastify, request, reply)
+    if (reply.sent) return
+    await guard(request, reply)
   })
 
   const getQueue = () => {

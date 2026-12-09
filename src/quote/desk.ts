@@ -174,7 +174,8 @@ export function blankDraft(opts: {
 
 // ── Rules for a staff save ──────────────────────────────────────────────────
 
-export type StaffRole = 'admin' | 'sales' | 'viewer'
+// Every staff role (utils/staffRoles.ts); the quote engine treats any non-admin the same in its checks
+export type StaffRole = 'admin' | 'operations' | 'sales' | 'finance' | 'capture' | 'editor' | 'developer' | 'viewer'
 
 export interface CheckContext {
   role: StaffRole

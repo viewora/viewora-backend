@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { requireAdmin, auditLog } from './admin.js'
+import { staffGuard } from '../utils/staffRoles.js'
 import { generatePartnerKey } from '../utils/partnerKeys.js'
 import { parseWithSchema } from '../utils/validation.js'
 import { syncPartnerAgents } from '../partners/billing.js'
@@ -47,8 +48,11 @@ const PARTNER_COLS = 'id, name, slug, status, contact_email, allowed_embed_origi
 const KEY_COLS = 'id, mode, label, key_prefix, created_at, last_used_at, revoked_at'
 
 export default async function partnerAdmin(fastify: FastifyInstance) {
+  const guard = staffGuard(fastify, 'partners:manage')
   fastify.addHook('preHandler', async (request, reply) => {
     await requireAdmin(fastify, request, reply)
+    if (reply.sent) return
+    await guard(request, reply)
   })
 
   // Drop cached key lookups for a partner so suspensions and revocations
