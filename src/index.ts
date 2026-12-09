@@ -51,6 +51,8 @@ import quoteStaffAppRoutes from './routes/quoteStaffApp.js'
 import partnerApiRoutes from './routes/partnerApi.js'
 import partnerAdminRoutes from './routes/partnerAdmin.js'
 import partnerPublicRoutes from './routes/partnerPublic.js'
+import selfHostRoutes from './routes/selfHost.js'
+import selfHostAdminRoutes from './routes/selfHostAdmin.js'
 import { keepsOwnShape } from './utils/ownShapeRoutes.js'
 import tilesRoutes from './routes/tiles.js'
 import whatsappRoutes from './routes/whatsapp.js'
@@ -438,6 +440,12 @@ if (process.env.PARTNER_API_ENABLED === '1') {
     fastify.register(partnerAdminRoutes, { prefix: '/admin/partners' })
     fastify.register(partnerPublicRoutes)
   }
+}
+// Self-hosted tour exports and licenses: off until SELF_HOST_ENABLED=1. Signing needs
+// SELF_HOST_SIGNING_KEY (npm run selfhost:keygen); without it routes answer 503.
+if (process.env.SELF_HOST_ENABLED === '1') {
+  fastify.register(selfHostRoutes, { prefix: '/self-host' })
+  fastify.register(selfHostAdminRoutes, { prefix: '/admin/self-host' })
 }
 fastify.register(tilesRoutes)
 fastify.register(whatsappRoutes, { prefix: '/whatsapp' })
