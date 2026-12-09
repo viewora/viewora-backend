@@ -275,6 +275,9 @@ test('desk routes: New to Quoted — create, edit, send a link, the client opens
   const afterEdit = (await call('GET', `/admin/quote/quotes/${quoteId}`, SALES)).json().quote
   assert.equal(afterEdit.options[1].total, editor.quote.options[1].total + 6000)
 
+  // Staff cannot print a draft
+  assert.equal((await call('GET', `/admin/quote/quotes/${quoteId}/pdf`, SALES)).statusCode, 409)
+
   // Send as a link: the lead moves to Quoted, only the hash is stored
   const sent = await call('POST', `/admin/quote/quotes/${quoteId}/send`, SALES, { channel: 'link' })
   assert.equal(sent.statusCode, 200, sent.body)
@@ -310,6 +313,11 @@ test('desk routes: New to Quoted — create, edit, send a link, the client opens
   assert.equal(pdf.headers['content-type'], 'application/pdf')
   assert.match(String(pdf.headers['content-disposition']), /Viewora-quote-Q-[0-9A-F]{8}-2\.pdf/)
   assert.equal(pdf.rawPayload.subarray(0, 5).toString(), '%PDF-')
+  // Staff get the same PDF once it has been sent
+  const staffPdf = await call('GET', `/admin/quote/quotes/${quoteId}/pdf`, SALES)
+  assert.equal(staffPdf.statusCode, 200, staffPdf.body)
+  assert.equal(staffPdf.rawPayload.subarray(0, 5).toString(), '%PDF-')
+  assert.match(String(staffPdf.headers['content-disposition']), /Viewora-quote-Q-[0-9A-F]{8}-2\.pdf/)
 
   // Unknown and malformed links
   assert.equal((await fastify.inject({ method: 'GET', url: `/t/view/${'x'.repeat(43)}` })).statusCode, 404)

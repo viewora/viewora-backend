@@ -271,6 +271,36 @@ export default async function quoteDeskRoutes(fastify: FastifyInstance, opts: De
   })
 
   // GET /admin/quote/quotes/:id: the editor's data
+  // GET /admin/quote/quotes/:id/pdf: the same PDF the client downloads, for staff
+  // to print or send by hand. Only once the quote has gone out: a draft or one
+  // waiting for approval cannot leave the office this way.
+  fastify.get('/quotes/:id/pdf', async (request, reply) => {
+    if (!allowed(request, reply, 'leads:read')) return
+    const params = parseWithSchema(reply, id, request.params)
+    if (!params) return
+    const doc = await loadQuote(reply, params.id)
+    if (!doc) return
+    if (doc.status === 'draft' || doc.status === 'needs_approval') {
+      return reply.code(409).send({ code: 'NOT_SENT', statusMessage: 'Send the quote first. A draft has no PDF yet.' })
+    }
+    if (doc.status === 'superseded') {
+      return reply.code(409).send({ code: 'REPLACED', statusMessage: 'A newer version of this quote was sent. Download that one instead.' })
+    }
+    const [lead, ctx] = await Promise.all([doc.leadId ? desk.lead(doc.leadId) : null, desk.request(doc.requestId)])
+    // Staff copy: a lost quote still prints, as it was sent
+    const printable = doc.status === 'lost' ? { ...doc, status: 'sent' as const } : doc
+    const view = publicQuote({
+      linkId: '', expiresAt: '9999-12-31T00:00:00.000Z', revoked: false, quote: printable, lead,
+      moduleKey: ctx?.moduleKey ?? null, flags: ctx?.flags ?? [], replacedAt: null, org: ctx?.org ?? null,
+    }, now())
+    if (!view.options) return reply.code(409).send({ statusMessage: 'This quote has no PDF.' })
+    const pdf = await renderQuotePdf(view, { whatsapp: whatsappNumber })
+    reply.header('Cache-Control', 'no-store')
+    reply.header('Content-Type', 'application/pdf')
+    reply.header('Content-Disposition', `attachment; filename="Viewora-quote-${view.ref}.pdf"`)
+    return reply.send(pdf)
+  })
+
   fastify.get('/quotes/:id', async (request, reply) => {
     if (!allowed(request, reply, 'leads:read')) return
     const params = parseWithSchema(reply, id, request.params)
