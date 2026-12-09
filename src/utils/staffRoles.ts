@@ -130,6 +130,8 @@ const ROUTES: Record<string, PlatformPermission> = {
   'GET /admin/me': 'platform:read',
   'GET /admin/staff': 'platform:read',
   'PUT /admin/staff/:userId': 'staff:write',
+  'POST /admin/staff': 'staff:write',
+  'DELETE /admin/staff/:userId': 'staff:write',
 }
 
 export function permissionFor(method: string, url: string | undefined): PlatformPermission {

@@ -11,6 +11,11 @@ import { PERMISSIONS as QUOTE_PERMISSIONS, type Permission as QuotePermission } 
 // People get into the admin by profiles.is_admin; this only decides what they may do there.
 
 const userParams = z.object({ userId: z.string().uuid() })
+const addBody = z.object({
+  email: z.string().trim().toLowerCase().email().max(254),
+  role: staffRoleSchema,
+  display_name: z.string().trim().min(1).max(80),
+})
 const staffBody = z.object({
   role: staffRoleSchema,
   display_name: z.string().trim().min(1).max(80),
@@ -106,5 +111,56 @@ export default async function adminStaffRoutes(fastify: FastifyInstance) {
     forgetStaff(params.userId)
     await auditLog(fastify, request, 'set_staff_role', 'user', params.userId, { before: before ?? null, after: body })
     return reply.send({ success: true, data: { id: params.userId, ...body } })
+  })
+
+  // POST /admin/staff: give an existing Viewora account admin access, with a role
+  fastify.post('/staff', async (request, reply) => {
+    const body = parseWithSchema(reply, addBody, request.body)
+    if (!body) return
+    const { data: profile } = await fastify.supabase.from('profiles')
+      .select('id, email, is_admin').ilike('email', body.email).maybeSingle()
+    if (!profile) {
+      return reply.code(404).send({ code: 'NO_ACCOUNT', statusMessage: `No Viewora account uses ${body.email}. Ask them to sign up at app.viewora.software first, then add them here.` })
+    }
+    const p = profile as any
+    // Role first: if it fails, they never get in with full (no-role) access
+    const { error: roleError } = await fastify.supabase.from('qe_staff')
+      .upsert({ user_id: p.id, role: body.role, display_name: body.display_name, active: true }, { onConflict: 'user_id' })
+    if (roleError) {
+      fastify.log.error(roleError)
+      if ((roleError as any).code === '23514') return reply.code(503).send({ statusMessage: 'This role needs a database update first (migration-staff-roles.sql). Nothing was changed.' })
+      return reply.code(500).send({ statusMessage: 'Could not save the role. Nothing was changed.' })
+    }
+    if (!p.is_admin) {
+      const { error } = await fastify.supabase.from('profiles').update({ is_admin: true }).eq('id', p.id)
+      if (error) {
+        fastify.log.error(error)
+        return reply.code(500).send({ statusMessage: 'The role was saved but admin access was not given. Try again.' })
+      }
+    }
+    forgetStaff(p.id)
+    await auditLog(fastify, request, 'add_staff', 'user', p.id, { email: p.email, role: body.role, was_admin: !!p.is_admin })
+    return reply.send({ success: true, data: { id: p.id, email: p.email, role: body.role, already_admin: !!p.is_admin } })
+  })
+
+  // DELETE /admin/staff/:userId: take away admin access (their Viewora account stays)
+  fastify.delete('/staff/:userId', async (request, reply) => {
+    const params = parseWithSchema(reply, userParams, request.params)
+    if (!params) return
+    if (params.userId === request.staff!.id) {
+      return reply.code(409).send({ code: 'SELF_REMOVE', statusMessage: 'You cannot remove your own admin access. Ask another administrator.' })
+    }
+    const { data: profile } = await fastify.supabase.from('profiles').select('id, email, is_admin').eq('id', params.userId).maybeSingle()
+    if (!profile || !(profile as any).is_admin) return reply.code(404).send({ statusMessage: 'That person does not have admin access.' })
+    const { error } = await fastify.supabase.from('profiles').update({ is_admin: false }).eq('id', params.userId)
+    if (error) {
+      fastify.log.error(error)
+      return reply.code(500).send({ statusMessage: 'Could not remove admin access. Nothing was changed.' })
+    }
+    // Switch off the staff row too, so quote-engine work they own shows them as inactive
+    await fastify.supabase.from('qe_staff').update({ active: false }).eq('user_id', params.userId)
+    forgetStaff(params.userId)
+    await auditLog(fastify, request, 'remove_staff', 'user', params.userId, { email: (profile as any).email })
+    return reply.send({ success: true, data: { removed: true } })
   })
 }

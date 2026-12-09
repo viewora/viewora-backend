@@ -17,12 +17,14 @@ function stub(staff: Record<string, any>, calls: any[], profiles: Record<string,
       const filters: Record<string, any> = {}
       const b: any = {}
       for (const m of ['select', 'order', 'limit', 'in', 'neq']) b[m] = () => b
+      b.ilike = (k: string, v: any) => { filters[k] = v; return b }
       b.eq = (k: string, v: any) => { filters[k] = v; return b }
       b.upsert = (row: any) => { calls.push({ upsert: table, row }); return b }
       b.update = (row: any) => { calls.push({ update: table, row }); return b }
       b.insert = (row: any) => { calls.push({ insert: table, row }); return b }
       const result = () => {
         if (table === 'qe_staff') return filters.user_id ? { data: staff[filters.user_id] ?? null, error: null } : { data: Object.entries(staff).map(([user_id, r]) => ({ user_id, ...r })), error: null }
+        if (table === 'profiles' && filters.email) return { data: Object.values(profiles).find((p: any) => p.email === filters.email) ?? null, error: null }
         if (table === 'profiles') return filters.id ? { data: profiles[filters.id] ?? null, error: null } : { data: [{ id: ME, email: 'me@x.ke', full_name: 'Me' }, { id: OTHER, email: 'o@x.ke', full_name: 'Other' }], error: null }
         if (table === 'scenes') return { data: [], error: null }
         if (table === 'properties') return { data: { id: SPACE, slug: 's', title: 'T', user_id: ME }, error: null }
@@ -136,4 +138,27 @@ test('if the role lookup fails, the request is refused, not let through', async 
   await app.register(adminStaffRoutes, { prefix: '/admin' })
   const res = await app.inject({ method: 'GET', url: '/admin/me', headers: as() })
   assert.equal(res.statusCode, 503)
+})
+
+test('an administrator adds a staff member by email: role first, then admin access', async () => {
+  const calls: any[] = []
+  const app = await build({}, calls, { [OTHER]: { id: OTHER, email: 'njeri@example.co.ke', is_admin: false } })
+  const res = await app.inject({ method: 'POST', url: '/admin/staff', headers: as(), payload: { email: ' Njeri@Example.co.ke ', role: 'sales', display_name: 'Njeri' } })
+  assert.equal(res.statusCode, 200, res.body)
+  const i = calls.findIndex(c => c.upsert === 'qe_staff'), j = calls.findIndex(c => c.update === 'profiles')
+  assert.ok(i >= 0 && j > i, 'role is saved before access is given')
+  assert.deepEqual(calls[j].row, { is_admin: true })
+  const none = await app.inject({ method: 'POST', url: '/admin/staff', headers: as(), payload: { email: 'nobody@example.co.ke', role: 'sales', display_name: 'X' } })
+  assert.equal(none.statusCode, 404)
+})
+
+test('removing admin access: not yourself, and not by non-administrators', async () => {
+  const calls: any[] = []
+  const app = await build({}, calls, { [OTHER]: { id: OTHER, email: 'o@x.ke', is_admin: true } })
+  assert.equal((await app.inject({ method: 'DELETE', url: `/admin/staff/${ME}`, headers: as() })).statusCode, 409)
+  const ok = await app.inject({ method: 'DELETE', url: `/admin/staff/${OTHER}`, headers: as() })
+  assert.equal(ok.statusCode, 200, ok.body)
+  assert.deepEqual(calls.find(c => c.update === 'profiles').row, { is_admin: false })
+  const ops = await build({ [ME]: { role: 'operations', display_name: 'O', active: true } }, [], { [OTHER]: { id: OTHER, is_admin: true } })
+  assert.equal((await ops.inject({ method: 'DELETE', url: `/admin/staff/${OTHER}`, headers: as() })).statusCode, 403)
 })
