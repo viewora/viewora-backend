@@ -342,3 +342,13 @@ test('a failing audit write never loses a new license or its one-time token', as
   assert.equal((await mem.store.listLicenses()).length, 1)
   await f.close()
 })
+
+test('the public price list shows labels and amounts only, and needs no login', async () => {
+  const { f } = await app()
+  const res = await f.inject({ method: 'GET', url: '/self-host/prices' })
+  assert.equal(res.statusCode, 200)
+  const prices = (res.json().data ?? res.json()).prices
+  assert.ok(prices.length >= 1)
+  for (const p of prices) assert.deepEqual(Object.keys(p).sort(), ['amount_kes', 'amount_usd_cents', 'key', 'label', 'note', 'unit'])
+  await f.close()
+})

@@ -59,6 +59,19 @@ export default async function selfHostRoutes(fastify: FastifyInstance, opts: Sel
   const store = opts.store ?? supabaseSelfHostStore(fastify)
   const deps: SelfHostDeps = { ...defaultDeps(fastify, store), ...opts.deps, store }
 
+  // ── Public: the price list the marketing page shows ────────────────────────
+  // Only what a visitor may see. An empty amount means "ask for a quote".
+  fastify.get('/prices', { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (request, reply) => {
+    try {
+      const prices = (await store.listPrices()).map(p => ({
+        key: p.key, label: p.label, unit: p.unit, amount_kes: p.amount_kes, amount_usd_cents: p.amount_usd_cents, note: p.note,
+      }))
+      return reply.header('Cache-Control', 'public, max-age=300').send({ prices })
+    } catch (err) {
+      return sendSelfHostError(reply, err, request.log)
+    }
+  })
+
   // ── Owner ──────────────────────────────────────────────────────────────────
   fastify.get('/licenses', { preHandler: fastify.authenticate }, async (request, reply) => {
     const userId = (request.user as any).sub as string
