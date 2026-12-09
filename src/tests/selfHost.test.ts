@@ -331,3 +331,14 @@ test('staff can check a license file a client sends in', async () => {
   const tampered = { ...file, sig: file.sig.slice(0, -4) + 'AAAA' }
   assert.equal((await f.inject({ method: 'POST', url: '/admin/self-host/verify', headers: admin, payload: { file: tampered } })).json().valid, false)
 })
+
+test('a failing audit write never loses a new license or its one-time token', async () => {
+  const { f, mem, admin } = await app()
+  // The test app has no Supabase client, so the audit insert throws.
+  const res = await f.inject({ method: 'POST', url: '/admin/self-host', headers: { ...admin, 'x-admin-id': OWNER }, payload: createBody() })
+  assert.equal(res.statusCode, 201, res.body)
+  const body = res.json().data ?? res.json()
+  assert.match(body.sync_token, /^vosh_/)
+  assert.equal((await mem.store.listLicenses()).length, 1)
+  await f.close()
+})

@@ -15,7 +15,7 @@
 //   GET    /prices  PATCH /prices/:key
 //   POST   /verify                    check a license file a client sent in
 
-import type { FastifyInstance } from 'fastify'
+import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { requireAdmin, auditLog } from './admin.js'
 import { parseWithSchema } from '../utils/validation.js'
@@ -24,6 +24,16 @@ import { buildPlan, defaultDeps, licensePayloadOf, signedLicenseFor, type SelfHo
 import { pickRelease } from '../selfhost/exportPlan.js'
 import { supabaseSelfHostStore, type LicensePatch, type LicenseRow, type SelfHostStore } from '../selfhost/store.js'
 import { sendSelfHostError } from './selfHost.js'
+
+// The change is already saved when this runs (and a new sync token exists only in this
+// response), so a failed audit write is logged, never turned into an error for staff.
+async function audit(fastify: FastifyInstance, request: FastifyRequest, ...rest: [string, string, string, Record<string, unknown>?]) {
+  try {
+    await auditLog(fastify, request, ...rest)
+  } catch (err) {
+    request.log.warn({ err, action: rest[0] }, 'self-host audit log not written')
+  }
+}
 
 export interface SelfHostAdminOptions {
   store?: SelfHostStore
@@ -184,7 +194,7 @@ export default async function selfHostAdmin(fastify: FastifyInstance, opts: Self
         sync_token_hash: token?.hash ?? null,
         notes: body.notes ?? null,
       })
-      await auditLog(fastify, request, 'self_host.license.create', 'self_host_license', row.id, { license: row.license_number, tier: row.tier, tours: row.space_ids.length, white_label: row.white_label })
+      await audit(fastify, request, 'self_host.license.create', 'self_host_license', row.id, { license: row.license_number, tier: row.tier, tours: row.space_ids.length, white_label: row.white_label })
       return reply.code(201).send({ license: staffLicense(row), sync_token: token?.token ?? null })
     } catch (err) {
       return sendSelfHostError(reply, err, request.log)
@@ -227,7 +237,7 @@ export default async function selfHostAdmin(fastify: FastifyInstance, opts: Self
         patch.sync_token_prefix = null
       }
       const updated = await store.updateLicense(row.id, patch)
-      await auditLog(fastify, request, 'self_host.license.update', 'self_host_license', row.id, { fields: Object.keys(body) })
+      await audit(fastify, request, 'self_host.license.update', 'self_host_license', row.id, { fields: Object.keys(body) })
       return reply.send({ license: staffLicense(updated!), sync_token: token?.token ?? null })
     } catch (err) {
       return sendSelfHostError(reply, err, request.log)
@@ -243,7 +253,7 @@ export default async function selfHostAdmin(fastify: FastifyInstance, opts: Self
     if (!row) return reply.code(404).send({ code: 'LICENSE_NOT_FOUND', statusMessage: 'License not found.' })
     if (row.status === 'revoked') return reply.send({ license: staffLicense(row) })
     const updated = await store.updateLicense(row.id, { status: 'revoked', revoked_at: new Date().toISOString(), revoked_reason: body.reason, sync_token_hash: null, sync_token_prefix: null })
-    await auditLog(fastify, request, 'self_host.license.revoke', 'self_host_license', row.id, { reason: body.reason })
+    await audit(fastify, request, 'self_host.license.revoke', 'self_host_license', row.id, { reason: body.reason })
     return reply.send({ license: staffLicense(updated!) })
   })
 
@@ -256,7 +266,7 @@ export default async function selfHostAdmin(fastify: FastifyInstance, opts: Self
     if (row.tier !== 'connected') return reply.code(409).send({ code: 'NOT_CONNECTED', statusMessage: 'Only connected licenses use a sync token.' })
     const token = generateSyncToken()
     const updated = await store.updateLicense(row.id, { sync_token_hash: token.hash, sync_token_prefix: token.prefix, sync_last_used_at: null })
-    await auditLog(fastify, request, 'self_host.license.token', 'self_host_license', row.id, { prefix: token.prefix })
+    await audit(fastify, request, 'self_host.license.token', 'self_host_license', row.id, { prefix: token.prefix })
     return reply.send({ license: staffLicense(updated!), sync_token: token.token })
   })
 
@@ -285,7 +295,7 @@ export default async function selfHostAdmin(fastify: FastifyInstance, opts: Self
       const row = await store.getLicense(p.id)
       if (!row) return reply.code(404).send({ code: 'LICENSE_NOT_FOUND', statusMessage: 'License not found.' })
       const plan = await buildPlan(deps, row, p.spaceId, 'staff')
-      await auditLog(fastify, request, 'self_host.export', 'self_host_license', row.id, { space_id: p.spaceId, export: plan.export.number })
+      await audit(fastify, request, 'self_host.export', 'self_host_license', row.id, { space_id: p.spaceId, export: plan.export.number })
       return reply.send(plan)
     } catch (err) {
       return sendSelfHostError(reply, err, request.log)
@@ -301,7 +311,7 @@ export default async function selfHostAdmin(fastify: FastifyInstance, opts: Self
     if (!body) return
     const updated = await store.updatePrice(p.key, body)
     if (!updated) return reply.code(404).send({ code: 'PRICE_NOT_FOUND', statusMessage: 'No price with that key.' })
-    await auditLog(fastify, request, 'self_host.price.update', 'self_host_price', p.key, body)
+    await audit(fastify, request, 'self_host.price.update', 'self_host_price', p.key, body)
     return reply.send({ price: updated })
   })
 
