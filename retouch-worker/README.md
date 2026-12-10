@@ -58,6 +58,27 @@ right edges are joined and the poles are weighted by the area they really cover.
 
 Measured on a 71 MP photo, 8 threads: preview ~2 s, full photo ~10–16 s.
 
+## Blur faces (faces.py): find and blur faces
+
+YuNet (OpenCV's face detector, MIT, 230 KB, baked into the image and checked by
+hash in `warmup.py`). A 360° photo is scanned in overlapping tiles at full size,
+half and quarter size (near and far faces), in three latitude bands, each
+squeezed sideways by cos(latitude) so faces above and below the horizon look
+normal to the detector again. The horizon strip is also scanned at 2× for
+people far away. Tiles wrap round the left/right seam; overlapping finds merge.
+
+The score threshold is low on purpose (0.55): a missed face is worse than a
+false find, which the owner unticks. On the test photo: 10 of 10 faces found
+(40 to 265 px, up to 50° above or below the horizon, one across the seam), plus
+2 car wheels. 70 MP takes ~12 s on 8 threads.
+
+Blurring shrinks each face to about 7 px across and scales it back up, so the
+detail is gone rather than hidden. The ellipse is grown to cover hair and ears,
+with a soft edge.
+
+`POST /faces` returns faces as shares of the photo; `POST /blur` takes the
+areas to blur and returns the photo.
+
 ## Railway setup (once)
 
 1. **New service** from the `viewora-backend` repo. Root directory: `retouch-worker`.

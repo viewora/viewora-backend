@@ -6,6 +6,11 @@
                 Header X-Light: {"exposure","shadows","highlights"} or {"auto": true},
                 plus "pano" (360° photo) and optional "out_side" (shrink, for previews).
                 Response: JPEG bytes; header X-Light-Result: {"params": {...}, "ms": n}.
+- POST /faces : find faces. Body: the JPEG bytes; header X-Faces: {"pano": bool}.
+                Response (JSON): {"faces": [{"u","v","w","h","score"}], "width", "height", "ms"}
+                (u, v = top-left as a share of the photo's width / height).
+- POST /blur  : blur areas. Body: the JPEG bytes; header X-Blur: {"pano", "boxes": [{"u","v","w","h"}],
+                optional "out_side"}. Response: JPEG bytes; header X-Blur-Result: {"ms", "width", "height"}.
 - GET  /health: for Railway's health check and the API's wake-up loop.
 
 Request  (JSON): {"image": <base64 JPEG/PNG>, "mask": <base64 PNG, white = erase>}
@@ -32,6 +37,7 @@ import numpy as np
 from dualstack import DualStackServer
 from retouch import EraseError, erase
 from light import LightError, LightParams, light
+from faces import FaceError, blur_boxes, boxes_from_fracs, find_faces
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("retouch")
@@ -84,12 +90,68 @@ def run_erase(body: dict) -> dict:
     }
 
 
-def run_light(raw: bytes, header: str) -> tuple[bytes, dict]:
+def _opts(header: str, name: str) -> dict:
     try:
         opts = json.loads(header or "{}")
         assert isinstance(opts, dict)
+        return opts
     except Exception:
-        raise LightError("X-Light must be a JSON object.")
+        raise LightError(f"{name} must be a JSON object.")
+
+
+def _decode_photo(raw: bytes) -> np.ndarray:
+    """RGB photo, refusing anything too large before it is decoded in full."""
+    head = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_REDUCED_COLOR_8)
+    if head is None:
+        raise LightError("Image could not be read.")
+    if head.shape[0] * 8 * head.shape[1] * 8 > MAX_LIGHT_PIXELS * 1.05 or max(head.shape[:2]) * 8 > MAX_LIGHT_SIDE + 8:
+        raise LightError("Photo is too large.")
+    bgr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise LightError("Image could not be read.")
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+def _jpeg(rgb: np.ndarray, quality: int) -> bytes:
+    ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                           [cv2.IMWRITE_JPEG_QUALITY, quality, cv2.IMWRITE_JPEG_OPTIMIZE, 1])
+    if not ok:
+        raise RuntimeError("encoding failed")
+    return jpg.tobytes()
+
+
+def run_faces(raw: bytes, header: str) -> dict:
+    opts = _opts(header, "X-Faces")
+    rgb = _decode_photo(raw)
+    t0 = time.perf_counter()
+    found = find_faces(rgb, pano=bool(opts.get("pano")))
+    ms = int((time.perf_counter() - t0) * 1000)
+    H, W = rgb.shape[:2]
+    log.info("faces %dx%d: %d in %d ms", W, H, len(found), ms)
+    return {"faces": [b.as_frac(W, H) for b in found], "width": W, "height": H, "ms": ms}
+
+
+def run_blur(raw: bytes, header: str) -> tuple[bytes, dict]:
+    opts = _opts(header, "X-Blur")
+    out_side = opts.get("out_side")
+    if out_side is not None and (not isinstance(out_side, int) or not 256 <= out_side <= MAX_LIGHT_SIDE):
+        raise FaceError("out_side must be a whole number of pixels between 256 and 16384.")
+    rgb = _decode_photo(raw)
+    H, W = rgb.shape[:2]
+    boxes = boxes_from_fracs(opts.get("boxes", []), W, H)
+    t0 = time.perf_counter()
+    out = blur_boxes(rgb, boxes, pano=bool(opts.get("pano")))
+    if out_side and max(out.shape[:2]) > out_side:
+        s = out_side / max(out.shape[:2])
+        out = cv2.resize(out, (round(out.shape[1] * s), round(out.shape[0] * s)), interpolation=cv2.INTER_AREA)
+    data = _jpeg(out, 95 if out_side is None else 88)
+    ms = int((time.perf_counter() - t0) * 1000)
+    log.info("blur %dx%d: %d areas in %d ms", W, H, len(boxes), ms)
+    return data, {"ms": ms, "width": int(out.shape[1]), "height": int(out.shape[0])}
+
+
+def run_light(raw: bytes, header: str) -> tuple[bytes, dict]:
+    opts = _opts(header, "X-Light")
     params = None
     if not opts.get("auto"):
         try:
@@ -101,26 +163,13 @@ def run_light(raw: bytes, header: str) -> tuple[bytes, dict]:
     if out_side is not None and (not isinstance(out_side, int) or not 256 <= out_side <= MAX_LIGHT_SIDE):
         raise LightError("out_side must be a whole number of pixels between 256 and 16384.")
     quality = 95 if out_side is None else 88
-    # Check the size before decoding, so a huge image can't exhaust memory
-    head = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_REDUCED_COLOR_8)
-    if head is None:
-        raise LightError("Image could not be read.")
-    if head.shape[0] * 8 * head.shape[1] * 8 > MAX_LIGHT_PIXELS * 1.05 or max(head.shape[:2]) * 8 > MAX_LIGHT_SIDE + 8:
-        raise LightError("Photo is too large.")
-    bgr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
-    if bgr is None:
-        raise LightError("Image could not be read.")
+    rgb = _decode_photo(raw)
     t0 = time.perf_counter()
-    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    del bgr
     out, used = light(rgb, params, pano=bool(opts.get("pano")), out_side=out_side)
-    ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(out, cv2.COLOR_RGB2BGR),
-                           [cv2.IMWRITE_JPEG_QUALITY, quality, cv2.IMWRITE_JPEG_OPTIMIZE, 1])
-    if not ok:
-        raise RuntimeError("encoding failed")
+    data = _jpeg(out, quality)
     ms = int((time.perf_counter() - t0) * 1000)
     log.info("light %dx%d -> %dx%d %s in %d ms", rgb.shape[1], rgb.shape[0], out.shape[1], out.shape[0], used.as_dict(), ms)
-    return jpg.tobytes(), {"params": used.as_dict(), "ms": ms, "width": int(out.shape[1]), "height": int(out.shape[0])}
+    return data, {"params": used.as_dict(), "ms": ms, "width": int(out.shape[1]), "height": int(out.shape[0])}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -137,16 +186,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "model": _model is not None})
         self._send(404, {"error": "not found"})
 
-    def _send_bytes(self, data: bytes, result: dict):
+    def _send_bytes(self, data: bytes, result: dict, header: str = "X-Light-Result"):
         self.send_response(200)
         self.send_header("Content-Type", "image/jpeg")
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("X-Light-Result", json.dumps(result))
+        self.send_header(header, json.dumps(result))
         self.end_headers()
         self.wfile.write(data)
 
     def do_POST(self):
-        if self.path not in ("/erase", "/light"):
+        if self.path not in ("/erase", "/light", "/faces", "/blur"):
             return self._send(404, {"error": "not found"})
         secret = _secret()
         if not secret:   # fail closed: never run unauthenticated
@@ -155,18 +204,23 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(given.encode(), f"Bearer {secret}".encode()):
             return self._send(401, {"error": "unauthorised"})
         length = int(self.headers.get("Content-Length") or 0)
-        limit = MAX_LIGHT_BODY if self.path == "/light" else MAX_BODY
+        limit = MAX_BODY if self.path == "/erase" else MAX_LIGHT_BODY
         if length <= 0 or length > limit:
             return self._send(413, {"error": "request too large"})
-        if self.path == "/light":
+        if self.path != "/erase":
+            name = self.path[1:]
             try:
-                data, result = run_light(self.rfile.read(length), self.headers.get("X-Light", ""))
-                return self._send_bytes(data, result)
-            except LightError as e:
+                raw = self.rfile.read(length)
+                if self.path == "/light":
+                    return self._send_bytes(*run_light(raw, self.headers.get("X-Light", "")))
+                if self.path == "/blur":
+                    return self._send_bytes(*run_blur(raw, self.headers.get("X-Blur", "")), header="X-Blur-Result")
+                return self._send(200, run_faces(raw, self.headers.get("X-Faces", "")))
+            except (LightError, FaceError) as e:
                 return self._send(422, {"error": str(e)})
             except Exception:
-                log.exception("light failed")
-                return self._send(500, {"error": "light failed"})
+                log.exception("%s failed", name)
+                return self._send(500, {"error": f"{name} failed"})
         try:
             body = json.loads(self.rfile.read(length))
             return self._send(200, run_erase(body))

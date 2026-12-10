@@ -48,6 +48,7 @@ import autolinkRoutes from './routes/autolink.js'
 import aiAssistantRoutes from './routes/aiAssistant.js'
 import retouchRoutes from './routes/retouch.js'
 import lightRoutes from './routes/light.js'
+import blurRoutes from './routes/blur.js'
 import captureRoutes from './routes/capture.js'
 import quoteRoutes from './routes/quote.js'
 import quoteAdminRoutes from './routes/quoteAdmin.js'
@@ -430,6 +431,7 @@ fastify.register(autolinkRoutes)
 fastify.register(aiAssistantRoutes)
 fastify.register(retouchRoutes)
 fastify.register(lightRoutes)
+fastify.register(blurRoutes)
 fastify.register(captureRoutes, { prefix: '/capture' })
 // Quote engine: off in production until QUOTE_ENGINE_ENABLED=1
 if (process.env.QUOTE_ENGINE_ENABLED === '1') {

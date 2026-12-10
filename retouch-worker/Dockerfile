@@ -1,4 +1,4 @@
-# Retouch worker: erases brushed areas of tour photos with LaMa on the CPU, then sleeps.
+# Retouch worker: Erase (LaMa), Light (tone mapping), Blur faces (YuNet), on the CPU, then sleeps.
 # Railway service with App Sleeping on (see railway.json, README.md).
 FROM python:3.11-slim
 
@@ -7,7 +7,8 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_DEFAULT_TIMEOUT=120 \
     PIP_RETRIES=10 \
-    LAMA_MODEL_PATH=/models/big-lama.pt
+    LAMA_MODEL_PATH=/models/big-lama.pt \
+    FACE_MODEL_PATH=/models/face_detection_yunet_2023mar.onnx
 
 WORKDIR /app
 # CPU-only PyTorch (the default wheel bundles ~2 GB of CUDA a CPU server never uses).

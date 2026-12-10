@@ -13,6 +13,7 @@ import { queueRetileScenes } from './utils/retile.js'
 import { applyEdit, editPanoramaUrl } from './utils/aiImageEdit.js'
 import { applySession, readMeta, retouchPanoramaKey } from './utils/retouch.js'
 import { applyLight, lightPanoramaKey, readLightMeta, type LightParams } from './utils/light.js'
+import { applyBlur, blurPanoramaKey, type Area as BlurArea } from './utils/blur.js'
 import { mediaDomain } from './utils/aiImageEdit.js'
 import { processSpinLook, queueSpinLookBackfill, r2HasCopies, SPIN_LOOK_JOB, type SpinLookJob } from './utils/spinLookJob.js'
 import {
@@ -334,6 +335,31 @@ async function processUploadJob(job: any) {
       if (finalAttempt) await refundAiUsage(fastify, userId, 'image_edits').catch(() => {})
       throw err
     }
+    return
+  }
+
+  // Blur faces: the chosen areas blurred in the full photo, saved as a new file, re-tiled. Free.
+  if (job.name === 'blur-apply') {
+    const { sceneId, spaceId, sessionId, areas, variant } =
+      job.data as { sceneId: string; spaceId: string; sessionId: string; areas: BlurArea[]; variant: string }
+    const { data: scene } = await fastify.supabase
+      .from('scenes').select('raw_image_url, original_raw_image_url').eq('id', sceneId).single()
+    if (!scene) return
+    const meta = await readLightMeta(fastify.s3, spaceId, sceneId, sessionId, 'blur')
+    if (!meta) throw new Error('blur session missing')
+    const newRaw = `${mediaDomain()}/${blurPanoramaKey(meta, areas)}`
+    if (scene.raw_image_url !== newRaw) {
+      if (scene.raw_image_url !== meta.rawImageUrl) {
+        fastify.log.warn({ sceneId, sessionId }, '[blur] photo changed before apply; dropped')
+        return
+      }
+      await applyBlur(fastify.s3, meta, areas)
+      await fastify.supabase.from('scenes').update({
+        raw_image_url:          newRaw,
+        original_raw_image_url: scene.original_raw_image_url ?? scene.raw_image_url,
+      }).eq('id', sceneId)
+    }
+    await processTileScene(fastify.s3, fastify.supabase, { sceneId, rawImageUrl: newRaw, spaceId, variant }, redis)
     return
   }
 

@@ -36,13 +36,16 @@ export type LightMeta = {
   createdAt:   string
 }
 
-export function lightPrefix(spaceId: string, sceneId: string, sessionId: string) {
-  return `spaces/${spaceId}/scenes/${sceneId}/light/${sessionId}`
+/** Whole-photo tools that share this session shape (a 4096 px copy for the screen). */
+export type PhotoTool = 'light' | 'blur'
+
+export function lightPrefix(spaceId: string, sceneId: string, sessionId: string, kind: PhotoTool = 'light') {
+  return `spaces/${spaceId}/scenes/${sceneId}/${kind}/${sessionId}`
 }
 
-export async function readLightMeta(s3: S3Client, spaceId: string, sceneId: string, sessionId: string): Promise<LightMeta | null> {
+export async function readLightMeta(s3: S3Client, spaceId: string, sceneId: string, sessionId: string, kind: PhotoTool = 'light'): Promise<LightMeta | null> {
   try {
-    return JSON.parse((await get(s3, `${lightPrefix(spaceId, sceneId, sessionId)}/meta.json`)).toString('utf8'))
+    return JSON.parse((await get(s3, `${lightPrefix(spaceId, sceneId, sessionId, kind)}/meta.json`)).toString('utf8'))
   } catch {
     return null
   }
@@ -75,7 +78,7 @@ export function lightPanoramaKey(meta: Pick<LightMeta, 'spaceId' | 'sceneId' | '
 
 /** Opens a Light session: stores a 4096 px copy of the panorama for previews. */
 export async function createLightSession(opts: {
-  s3: S3Client; spaceId: string; sceneId: string; rawImageUrl: string
+  s3: S3Client; spaceId: string; sceneId: string; rawImageUrl: string; kind?: PhotoTool
 }): Promise<{ meta: LightMeta; sourceUrl: string }> {
   const raw = await download(opts.rawImageUrl)
   const source = await sharp(raw, { limitInputPixels: false })
@@ -92,7 +95,7 @@ export async function createLightSession(opts: {
     height:      source.info.height,
     createdAt:   new Date().toISOString(),
   }
-  const prefix = lightPrefix(meta.spaceId, meta.sceneId, meta.sessionId)
+  const prefix = lightPrefix(meta.spaceId, meta.sceneId, meta.sessionId, opts.kind)
   const sourceUrl = await put(opts.s3, `${prefix}/source.jpg`, source.data, 'image/jpeg')
   await put(opts.s3, `${prefix}/meta.json`, Buffer.from(JSON.stringify(meta)), 'application/json')
   return { meta, sourceUrl }
