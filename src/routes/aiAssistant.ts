@@ -49,8 +49,11 @@ const assistantBodySchema = z.object({
 }).refine(b => b.scope === 'tour' || !!b.sceneId, { message: 'sceneId is required for scene and area prompts' })
   .refine(b => b.scope !== 'region' || !!b.region, { message: 'region is required for area prompts' })
 
+// Same limit as the editor's text box, so anything the owner can type is accepted
+const MAX_INSTRUCTION = 1000
+
 const imageEditBodySchema = z.object({
-  instruction:  z.string().trim().min(3).max(500),
+  instruction:  z.string().trim().min(3).max(MAX_INSTRUCTION),
   corners:      z.array(sphericalPoint).length(4),
   // Another scene of the same tour whose applied edits this one must match
   matchSceneId: z.string().uuid().optional(),
@@ -439,6 +442,11 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
     const userId = (req.user as any).sub
     const params = parseWithSchema(reply, sceneParamsSchema, (req as any).params)
     if (!params) return
+    // A plain message the editor can show, instead of "Request validation failed"
+    const typed = String((req.body as any)?.instruction ?? '').trim()
+    if (typed.length > MAX_INSTRUCTION) {
+      return reply.code(400).send({ statusMessage: `The instruction is too long (${typed.length} characters). Keep it under ${MAX_INSTRUCTION}.` })
+    }
     const body = parseWithSchema(reply, imageEditBodySchema, req.body)
     if (!body) return
 
