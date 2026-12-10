@@ -138,3 +138,16 @@ test('an edit of a flat-picture area lands inside it, not above its top row', as
   assert.ok(Math.abs(px(0, 62) - 120) < 10, 'above the top row untouched')
   assert.ok(Math.abs(px(0, 15) - 120) < 10, 'below the bottom row untouched')
 })
+
+test('a floor-to-ceiling wall on the flat photo fits, with fewer parts near floor and ceiling', () => {
+  const plan = planArea(box(-45, 45, 90, -90), 'latlong')
+  assert.ok(!plan.tooLarge, `${plan.parts.length} parts`)
+  assert.ok(plan.parts.length <= 8)
+  for (const part of plan.parts) {
+    for (const p of part) assert.ok(Math.abs(p.pitch / D) <= 82.01)
+    assert.doesNotThrow(() => viewForRegion(regionPoints(part, 'latlong')))
+  }
+  // a 150°-wide wall: the top and bottom rows take fewer columns than the middle
+  const wide = planArea(box(-75, 75, 82, -82), 'latlong')
+  assert.ok(wide.parts.length < wide.cols * wide.rows, `${wide.parts.length} vs ${wide.cols}x${wide.rows}`)
+})

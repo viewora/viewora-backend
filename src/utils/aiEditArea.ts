@@ -28,7 +28,9 @@ export const PART_DEG       = 50
 /** How much neighbouring parts overlap, so each continues the one before. */
 export const OVERLAP_DEG    = 8
 /** More parts than this is too slow and costly for one edit: the owner makes the area smaller. */
-export const MAX_PARTS      = 6
+export const MAX_PARTS      = 12
+/** Flat-photo areas stop this short of straight up / down (a wall never needs the zenith or the tripod spot). */
+const POLE_MARGIN_DEG = 8
 /** Widest overview the owner is shown (rectilinear views stretch badly past this). */
 const OVERVIEW_MAX_FOV_DEG  = 140
 const OVERVIEW_MARGIN       = 1.15
@@ -130,6 +132,7 @@ export type AreaPlan = { parts: SphericalPoint[][]; cols: number; rows: number; 
  * part fits one image-model edit. One part when the area is small enough.
  */
 export function planArea(corners: SphericalPoint[], shape: AreaShape = 'view'): AreaPlan {
+  if (shape === 'latlong') return planLatLong(corners)
   const { widthDeg, heightDeg } = regionSizeDeg(corners, shape)
   const cols = piecesFor(widthDeg), rows = piecesFor(heightDeg)
   const tooLarge = cols * rows > MAX_PARTS || widthDeg > 170 || heightDeg > 170
@@ -141,6 +144,39 @@ export function planArea(corners: SphericalPoint[], shape: AreaShape = 'view'): 
     }
   }
   return { parts, cols, rows, widthDeg, heightDeg, tooLarge }
+}
+
+/**
+ * A flat-photo area: rows top to bottom, each with only as many columns as
+ * its own width needs. Rows near the floor or ceiling are narrower in reality
+ * (the picture stretches them), so they take fewer parts.
+ */
+function planLatLong(input: SphericalPoint[]): AreaPlan {
+  const corners = clampPoles(input)
+  const { widthDeg, heightDeg } = regionSizeDeg(corners, 'latlong')
+  const rows = piecesFor(heightDeg)
+  const { yaw0, span } = latlong(corners)
+  const parts: SphericalPoint[][] = []
+  let cols = 1
+  for (const [t0, t1] of ranges(rows, heightDeg)) {
+    const top = at(corners, 0, t0, 'latlong').pitch, bottom = at(corners, 0, t1, 'latlong').pitch
+    const rowW = regionSizeDeg([
+      { yaw: yaw0, pitch: top }, { yaw: wrap(yaw0 + span), pitch: top },
+      { yaw: wrap(yaw0 + span), pitch: bottom }, { yaw: yaw0, pitch: bottom },
+    ], 'latlong').widthDeg
+    const n = piecesFor(rowW)
+    cols = Math.max(cols, n)
+    for (const [s0, s1] of ranges(n, rowW)) {
+      parts.push([at(corners, s0, t0, 'latlong'), at(corners, s1, t0, 'latlong'), at(corners, s1, t1, 'latlong'), at(corners, s0, t1, 'latlong')])
+    }
+  }
+  const tooLarge = parts.length > MAX_PARTS || span / DEG > 170
+  return { parts: parts.length > 1 ? parts : [corners], cols, rows, widthDeg, heightDeg, tooLarge }
+}
+
+function clampPoles(c: SphericalPoint[]): SphericalPoint[] {
+  const lim = (90 - POLE_MARGIN_DEG) * DEG
+  return c.map(p => ({ yaw: p.yaw, pitch: Math.max(-lim, Math.min(lim, p.pitch)) }))
 }
 
 /** A camera that shows the whole area with a little margin (for the owner to look at). */
