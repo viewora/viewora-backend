@@ -3,6 +3,7 @@ import sharp from 'sharp'
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { generateGeminiImage } from './gemini.js'
 import { industryFor } from './industry.js'
+import { areaOutline, overviewView, planArea, unionFootprint, type AreaPlan } from './aiEditArea.js'
 import {
   type EquirectSource, type ViewSpec,
   extractFootprint, renderPerspective, rgbToJpeg, sphericalToViewPixel,
@@ -38,6 +39,20 @@ export type EditMeta = {
   createdAt:   string
   /** Set when the edit copied the look of another scene's edits (see matchReferences). */
   matchSceneId?: string
+  /** A large area edited in overlapping parts: applied in this order, from part-<i>.jpg. */
+  parts?: Array<{ view: ViewSpec; mask: EditMeta['mask'] }>
+}
+
+/** A large area being edited part by part (plan.json until every part is done). */
+export type GroupPlan = {
+  editId:        string
+  sceneId:       string
+  rawImageUrl:   string
+  instruction:   string
+  createdAt:     string
+  matchSceneId?: string
+  corners:       SphericalPoint[]
+  parts:         Array<{ corners: SphericalPoint[]; view: ViewSpec; mask: EditMeta['mask'] }>
 }
 
 /** An earlier, applied edit whose result a new edit should match. */
@@ -130,6 +145,51 @@ export function renderRegionPreview(src: EquirectSource, corners: SphericalPoint
   return { view, mask, rgb: outlined(renderPerspective(src, view), mask) }
 }
 
+/**
+ * One image-model edit of a flat crop: `before` is the crop (RGB, CROP_SIZE²),
+ * `mask` the rectangle to change. Returns the crop as JPEG before and after.
+ */
+async function editCrop(opts: {
+  apiKey:      string
+  spaceType:   string | null
+  before:      Buffer
+  mask:        EditMeta['mask']
+  instruction: string
+  references?: EditReference[]
+  partNote?:   string
+}) {
+  const beforeJpeg = await rgbToJpeg(opts.before, CROP_SIZE, 92)
+  const refJpeg    = await rgbToJpeg(outlined(opts.before, opts.mask), CROP_SIZE, 85)
+  const industry = industryFor(opts.spaceType).label
+  const refs = (opts.references ?? []).slice(0, MAX_REFERENCES)
+  const editedRaw = await generateGeminiImage({
+    apiKey: opts.apiKey,
+    parts: [
+      { text: [
+        `This is a flat crop from a 360° virtual tour photo of a ${industry}.`,
+        'IMAGE 1 is the photo to edit. IMAGE 2 is the same photo with a red rectangle marking the area to change.',
+        `Edit IMAGE 1: ${opts.instruction}`,
+        'Change ONLY what is inside the red rectangle. Everything outside it must stay exactly as it is — same framing, perspective, lighting, colours and grain.',
+        'The result must be photorealistic and match the room\'s lighting and camera perspective. Do NOT draw the red rectangle in the output.',
+        ...(opts.partNote ? [opts.partNote] : []),
+        ...matchPrompt(refs),
+        'Return one image, the same framing as IMAGE 1.',
+      ].join('\n') },
+      { text: 'IMAGE 1:' },
+      { inline_data: { mime_type: 'image/jpeg', data: beforeJpeg.toString('base64') } },
+      { text: 'IMAGE 2:' },
+      { inline_data: { mime_type: 'image/jpeg', data: refJpeg.toString('base64') } },
+      ...refs.flatMap((r, i) => [
+        { text: `REFERENCE ${i + 1} (made with: "${r.instruction.slice(0, 300)}"):` },
+        { inline_data: { mime_type: 'image/jpeg', data: r.jpeg.toString('base64') } },
+      ]),
+    ],
+  })
+  // Models may return a different size — normalise to the crop grid
+  const afterJpeg = await sharp(editedRaw).resize(CROP_SIZE, CROP_SIZE, { fit: 'fill' }).jpeg({ quality: 92 }).toBuffer()
+  return { beforeJpeg, afterJpeg }
+}
+
 export async function previewEdit(opts: {
   s3:          S3Client
   apiKey:      string
@@ -148,36 +208,10 @@ export async function previewEdit(opts: {
   const { view, mask } = viewForRegion(opts.corners)
 
   const src    = await extractFootprint(raw, fullW, fullH, viewFootprint(view, fullW, fullH))
-  const before = renderPerspective(src, view)
-  const beforeJpeg = await rgbToJpeg(before, CROP_SIZE, 92)
-  const refJpeg    = await rgbToJpeg(outlined(before, mask), CROP_SIZE, 85)
-
-  const industry = industryFor(opts.spaceType).label
-  const refs = (opts.references ?? []).slice(0, MAX_REFERENCES)
-  const editedRaw = await generateGeminiImage({
-    apiKey: opts.apiKey,
-    parts: [
-      { text: [
-        `This is a flat crop from a 360° virtual tour photo of a ${industry}.`,
-        'IMAGE 1 is the photo to edit. IMAGE 2 is the same photo with a red rectangle marking the area to change.',
-        `Edit IMAGE 1: ${opts.instruction}`,
-        'Change ONLY what is inside the red rectangle. Everything outside it must stay exactly as it is — same framing, perspective, lighting, colours and grain.',
-        'The result must be photorealistic and match the room\'s lighting and camera perspective. Do NOT draw the red rectangle in the output.',
-        ...matchPrompt(refs),
-        'Return one image, the same framing as IMAGE 1.',
-      ].join('\n') },
-      { text: 'IMAGE 1:' },
-      { inline_data: { mime_type: 'image/jpeg', data: beforeJpeg.toString('base64') } },
-      { text: 'IMAGE 2:' },
-      { inline_data: { mime_type: 'image/jpeg', data: refJpeg.toString('base64') } },
-      ...refs.flatMap((r, i) => [
-        { text: `REFERENCE ${i + 1} (made with: "${r.instruction.slice(0, 300)}"):` },
-        { inline_data: { mime_type: 'image/jpeg', data: r.jpeg.toString('base64') } },
-      ]),
-    ],
+  const { beforeJpeg, afterJpeg } = await editCrop({
+    apiKey: opts.apiKey, spaceType: opts.spaceType, before: renderPerspective(src, view), mask,
+    instruction: opts.instruction, references: opts.references,
   })
-  // Models may return a different size — normalise to the crop grid
-  const afterJpeg = await sharp(editedRaw).resize(CROP_SIZE, CROP_SIZE, { fit: 'fill' }).jpeg({ quality: 92 }).toBuffer()
 
   const editId = randomUUID()
   const prefix = editPrefix(opts.spaceId, opts.sceneId, editId)
@@ -192,6 +226,153 @@ export async function previewEdit(opts: {
     put(opts.s3, `${prefix}/meta.json`,  Buffer.from(JSON.stringify(editMeta)), 'application/json'),
   ])
   return { editId, beforeUrl, afterUrl }
+}
+
+// ── Large areas: edited in overlapping parts ─────────────────────────────────
+// planArea (aiEditArea.ts) cuts the area; each part is a normal crop edit, but
+// its crop is rendered from the panorama with the parts before it already
+// blended in, so it continues them. Each part is its own request (billed as one
+// photo edit) so no request runs for minutes; plan.json + part-<i>.jpg in R2
+// hold the progress, and a failed part can be retried without redoing the rest.
+
+function featherFor(mask: EditMeta['mask']): number {
+  return Math.max(4, FEATHER_FRAC * Math.max(mask.x1 - mask.x0, mask.y1 - mask.y0))
+}
+
+async function decodeCrop(jpeg: Buffer, size: number): Promise<Buffer> {
+  const { data } = await sharp(jpeg).resize(size, size, { fit: 'fill' }).removeAlpha().raw().toBuffer({ resolveWithObject: true })
+  return data
+}
+
+/** Blends one edited crop into a patch, only where that crop's area (plus feather) can reach. */
+function blendPart(patch: EquirectSource, edited: Buffer, view: ViewSpec, mask: EditMeta['mask']) {
+  const feather = featherFor(mask)
+  const fp = rectFootprint(view, { x0: mask.x0 - feather, y0: mask.y0 - feather, x1: mask.x1 + feather, y1: mask.y1 + feather }, patch.fullW, patch.fullH)
+  blendInto(patch, edited, view, mask, feather, fp)
+}
+
+export function readPlan(s3: S3Client, spaceId: string, sceneId: string, editId: string): Promise<GroupPlan> {
+  return get(s3, `${editPrefix(spaceId, sceneId, editId)}/plan.json`).then(b => JSON.parse(b.toString()) as GroupPlan)
+}
+
+async function exists(s3: S3Client, key: string): Promise<boolean> {
+  try { await get(s3, key); return true } catch { return false }
+}
+
+/** Starts a part-by-part edit. Nothing is generated (or billed) yet. */
+export async function startGroupEdit(opts: {
+  s3: S3Client; spaceId: string; sceneId: string; rawImageUrl: string
+  corners: SphericalPoint[]; plan: AreaPlan; instruction: string; matchSceneId?: string
+}) {
+  const editId = randomUUID()
+  const plan: GroupPlan = {
+    editId, sceneId: opts.sceneId, rawImageUrl: opts.rawImageUrl, instruction: opts.instruction,
+    createdAt: new Date().toISOString(), corners: opts.corners,
+    ...(opts.matchSceneId ? { matchSceneId: opts.matchSceneId } : {}),
+    parts: opts.plan.parts.map(corners => ({ corners, ...viewForRegion(corners) })),
+  }
+  await put(opts.s3, `${editPrefix(opts.spaceId, opts.sceneId, editId)}/plan.json`, Buffer.from(JSON.stringify(plan)), 'application/json')
+  return { editId, parts: plan.parts.length }
+}
+
+/** True when part `index` is already done (a retried request then costs nothing). */
+export function groupPartDone(s3: S3Client, spaceId: string, sceneId: string, editId: string, index: number) {
+  return exists(s3, `${editPrefix(spaceId, sceneId, editId)}/part-${index}.jpg`)
+}
+
+/** Edits part `index` of a started group; earlier parts must be done. */
+export async function previewGroupPart(opts: {
+  s3: S3Client; apiKey: string; spaceId: string; sceneId: string; spaceType: string | null
+  plan: GroupPlan; index: number; references?: EditReference[]
+}) {
+  const { plan, index } = opts
+  const prefix = editPrefix(opts.spaceId, opts.sceneId, plan.editId)
+  const earlier = await Promise.all(plan.parts.slice(0, index).map((_, j) => get(opts.s3, `${prefix}/part-${j}.jpg`)))
+
+  const raw  = await download(plan.rawImageUrl)
+  const info = await sharp(raw, { limitInputPixels: false }).metadata()
+  const fullW = info.width!, fullH = info.height!
+  const part = plan.parts[index]
+  const patch = await extractFootprint(raw, fullW, fullH, viewFootprint(part.view, fullW, fullH))
+  for (let j = 0; j < earlier.length; j++) {
+    blendPart(patch, await decodeCrop(earlier[j], plan.parts[j].view.size), plan.parts[j].view, plan.parts[j].mask)
+  }
+
+  const n = plan.parts.length
+  const { afterJpeg } = await editCrop({
+    apiKey: opts.apiKey, spaceType: opts.spaceType, before: renderPerspective(patch, part.view), mask: part.mask,
+    instruction: plan.instruction, references: opts.references,
+    partNote: `This large area is being edited in ${n} overlapping parts, one after another; this is part ${index + 1} of ${n}. ` +
+      'Parts already done may show around or partly inside the red rectangle: continue them seamlessly so the whole area looks like one consistent edit.',
+  })
+  await put(opts.s3, `${prefix}/part-${index}.jpg`, afterJpeg, 'image/jpeg')
+}
+
+/** Once every part is done: the overview before/after the owner approves, and meta.json for apply. */
+export async function finishGroupEdit(opts: { s3: S3Client; spaceId: string; sceneId: string; plan: GroupPlan }) {
+  const { plan } = opts
+  const prefix = editPrefix(opts.spaceId, opts.sceneId, plan.editId)
+  const afters = await Promise.all(plan.parts.map((_, j) => get(opts.s3, `${prefix}/part-${j}.jpg`)))
+
+  const raw  = await download(plan.rawImageUrl)
+  const info = await sharp(raw, { limitInputPixels: false }).metadata()
+  const fullW = info.width!, fullH = info.height!
+  const view  = overviewView(plan.corners, CROP_SIZE)
+  const patch = await extractFootprint(raw, fullW, fullH, viewFootprint(view, fullW, fullH))
+  const beforeJpeg = await rgbToJpeg(renderPerspective(patch, view), CROP_SIZE, 92)
+  for (let j = 0; j < afters.length; j++) {
+    blendPart(patch, await decodeCrop(afters[j], plan.parts[j].view.size), plan.parts[j].view, plan.parts[j].mask)
+  }
+  const afterJpeg = await rgbToJpeg(renderPerspective(patch, view), CROP_SIZE, 92)
+
+  const px = areaOutline(plan.corners, 8).map(p => sphericalToViewPixel(view, p.yaw, p.pitch)).filter(Boolean) as Array<{ u: number; v: number }>
+  const clamp = (n: number) => Math.max(0, Math.min(CROP_SIZE, n))
+  const meta: EditMeta = {
+    editId: plan.editId, sceneId: plan.sceneId, rawImageUrl: plan.rawImageUrl, view,
+    mask: { x0: clamp(Math.min(...px.map(p => p.u))), x1: clamp(Math.max(...px.map(p => p.u))), y0: clamp(Math.min(...px.map(p => p.v))), y1: clamp(Math.max(...px.map(p => p.v))) },
+    instruction: plan.instruction, createdAt: new Date().toISOString(),
+    ...(plan.matchSceneId ? { matchSceneId: plan.matchSceneId } : {}),
+    parts: plan.parts.map(p => ({ view: p.view, mask: p.mask })),
+  }
+  const [beforeUrl, afterUrl] = await Promise.all([
+    put(opts.s3, `${prefix}/before.jpg`, beforeJpeg, 'image/jpeg'),
+    put(opts.s3, `${prefix}/after.jpg`,  afterJpeg,  'image/jpeg'),
+    put(opts.s3, `${prefix}/meta.json`,  Buffer.from(JSON.stringify(meta)), 'application/json'),
+  ])
+  return { editId: plan.editId, beforeUrl, afterUrl }
+}
+
+// ── Area check: what the owner sees before spending an edit ──────────────────
+
+const AREA_PREVIEW_SIZE = 640
+
+/** The area outlined in red on a flat view (part boundaries dashed white), and how it will be edited. */
+export async function renderAreaCheck(raw: Buffer, corners: SphericalPoint[]) {
+  const plan = planArea(corners)
+  const info = await sharp(raw, { limitInputPixels: false }).metadata()
+  const fullW = info.width!, fullH = info.height!
+  const S = AREA_PREVIEW_SIZE
+  const view = overviewView(corners, S)
+  const patch = await extractFootprint(raw, fullW, fullH, viewFootprint(view, fullW, fullH))
+  const rgb = renderPerspective(patch, view)
+
+  const dot = (p: { yaw: number; pitch: number }, r: number, col: [number, number, number]) => {
+    const q = sphericalToViewPixel(view, p.yaw, p.pitch)
+    if (!q) return
+    for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
+      const x = Math.round(q.u + dx), y = Math.round(q.v + dy)
+      if (x < 0 || y < 0 || x >= S || y >= S) continue
+      const o = (y * S + x) * 3
+      rgb[o] = col[0]; rgb[o + 1] = col[1]; rgb[o + 2] = col[2]
+    }
+  }
+  if (plan.parts.length > 1) {
+    for (const part of plan.parts) areaOutline(part, 96).forEach((p, i) => { if (i % 6 < 3) dot(p, 1, [255, 255, 255]) })
+  }
+  for (const p of areaOutline(corners, 160)) dot(p, 1, [255, 40, 40])
+
+  const jpeg = await sharp(rgb, { raw: { width: S, height: S, channels: 3 } }).jpeg({ quality: 80 }).toBuffer()
+  return { jpeg, plan }
 }
 
 /**
@@ -272,8 +453,17 @@ export async function applyEdit(opts: {
     throw Object.assign(new Error('This photo has changed since the preview was made — create the edit again.'), { statusCode: 409 })
   }
 
-  const [raw, afterJpeg] = await Promise.all([download(meta.rawImageUrl), get(opts.s3, `${prefix}/after.jpg`)])
-  const newJpeg = await compositeEdit(raw, meta, afterJpeg)
+  let newJpeg: Buffer
+  if (meta.parts?.length) {
+    const [raw, ...afters] = await Promise.all([
+      download(meta.rawImageUrl),
+      ...meta.parts.map((_, j) => get(opts.s3, `${prefix}/part-${j}.jpg`)),
+    ])
+    newJpeg = await compositeParts(raw, meta.parts, afters)
+  } else {
+    const [raw, afterJpeg] = await Promise.all([download(meta.rawImageUrl), get(opts.s3, `${prefix}/after.jpg`)])
+    newJpeg = await compositeEdit(raw, meta, afterJpeg)
+  }
   return put(opts.s3, `${prefix}/panorama.jpg`, newJpeg, 'image/jpeg')
 }
 
@@ -292,6 +482,21 @@ export async function compositeEdit(raw: Buffer, meta: Pick<EditMeta, 'view' | '
   }, fullW, fullH)
   const patch = await extractFootprint(raw, fullW, fullH, fp)
   blendInto(patch, edited, view, mask, feather)
+  return writeFootprint(raw, patch, 92)
+}
+
+/** Pure step of applyEdit for a part-by-part edit: every part blended, in order, in one patch. */
+export async function compositeParts(raw: Buffer, parts: NonNullable<EditMeta['parts']>, editedJpegs: Buffer[]): Promise<Buffer> {
+  const info  = await sharp(raw, { limitInputPixels: false }).metadata()
+  const fullW = info.width!, fullH = info.height!
+  const fps = parts.map(({ view, mask }) => {
+    const f = featherFor(mask)
+    return rectFootprint(view, { x0: mask.x0 - f, y0: mask.y0 - f, x1: mask.x1 + f, y1: mask.y1 + f }, fullW, fullH)
+  })
+  const patch = await extractFootprint(raw, fullW, fullH, unionFootprint(fps, fullW))
+  for (let j = 0; j < parts.length; j++) {
+    blendPart(patch, await decodeCrop(editedJpegs[j], parts[j].view.size), parts[j].view, parts[j].mask)
+  }
   return writeFootprint(raw, patch, 92)
 }
 
@@ -322,12 +527,22 @@ function rectFootprint(view: ViewSpec, r: EditMeta['mask'], fullW: number, fullH
 }
 
 /** Blends the edited crop into the panorama patch, weight 1 inside the mask fading to 0 over `feather` px. */
-function blendInto(patch: EquirectSource, edited: Buffer, view: ViewSpec, mask: EditMeta['mask'], feather: number) {
+function blendInto(
+  patch: EquirectSource, edited: Buffer, view: ViewSpec, mask: EditMeta['mask'], feather: number,
+  within?: { x0: number; width: number; y0: number; height: number },
+) {
   const { data, width: W, height: H, fullW, fullH, x0, y0 } = patch
   const S = view.size
-  for (let py = 0; py < H; py++) {
+  // Only the patch pixels the edit can reach (a part covers a small piece of a big patch)
+  let colFrom = 0, colTo = W, rowFrom = 0, rowTo = H
+  if (within && within.width < fullW) {
+    const dx = (((within.x0 - x0) % fullW) + fullW) % fullW
+    if (dx < W) { colFrom = dx; colTo = Math.min(W, dx + within.width) }
+    rowFrom = Math.max(0, within.y0 - y0); rowTo = Math.min(H, within.y0 + within.height - y0)
+  }
+  for (let py = rowFrom; py < rowTo; py++) {
     const pitch = (0.5 - (y0 + py + 0.5) / fullH) * Math.PI
-    for (let px = 0; px < W; px++) {
+    for (let px = colFrom; px < colTo; px++) {
       const yaw = ((((x0 + px) % fullW) + 0.5) / fullW - 0.5) * 2 * Math.PI
       const p = sphericalToViewPixel(view, yaw, pitch)
       if (!p) continue

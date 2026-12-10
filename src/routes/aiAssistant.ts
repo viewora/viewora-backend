@@ -6,7 +6,11 @@ import { parseWithSchema } from '../utils/validation.js'
 import { generateGemini, parseGeminiJson, failureReason, type GeminiPart } from '../utils/gemini.js'
 import { industryBrief } from '../utils/industry.js'
 import { consumeAi, getAiUsage, AiLimitError } from '../utils/aiUsage.js'
-import { appliedEdits, matchReferences, previewEdit, renderRegionPreview, type EditReference } from '../utils/aiImageEdit.js'
+import {
+  appliedEdits, finishGroupEdit, groupPartDone, matchReferences, previewEdit, previewGroupPart, readPlan,
+  renderAreaCheck, renderRegionPreview, startGroupEdit, type EditReference,
+} from '../utils/aiImageEdit.js'
+import { planArea, scaleArea } from '../utils/aiEditArea.js'
 import { decodeEquirect, renderPanoViews, rgbToJpeg, yawPitchToViewPoint, VIEW_YAWS_DEG } from '../utils/panoViews.js'
 import { clean, toProposals, MAX_ACTIONS, type Ctx } from '../utils/aiProposals.js'
 import { checkUserQuota } from '../utils/quotas.js'
@@ -66,6 +70,14 @@ const qualityStatusParamsSchema = z.object({ sceneId: z.string().uuid(), variant
 const qualityBatchStatusSchema = z.object({
   jobs: z.array(z.object({ sceneId: z.string().uuid(), variant: qualityVariantSchema })).min(1).max(MAX_QUALITY_SCENES),
 })
+
+const areaCheckBodySchema = z.object({
+  corners: z.array(sphericalPoint).length(4),
+  // Bigger / Smaller: grow or shrink the area about its centre first
+  scale:   z.number().min(0.5).max(2).optional(),
+})
+
+const partParamsSchema = z.object({ sceneId: z.string().uuid(), editId: z.string().uuid(), index: z.coerce.number().int().min(0).max(20) })
 
 const spaceParamsSchema = z.object({ spaceId: z.string().uuid() })
 const sceneParamsSchema = z.object({ sceneId: z.string().uuid() })
@@ -136,6 +148,25 @@ function sendAiError(reply: any, err: any) {
   return null
 }
 
+// The area check is run again on every Bigger / Smaller click; keep the last
+// few panoramas for a couple of minutes so each click doesn't re-download one.
+const PANO_CACHE_MS = 2 * 60_000
+const panoCache = new Map<string, { at: number; buf: Promise<Buffer> }>()
+function cachedPanorama(url: string): Promise<Buffer> {
+  const now = Date.now()
+  for (const [k, v] of panoCache) if (now - v.at > PANO_CACHE_MS) panoCache.delete(k)
+  const hit = panoCache.get(url)
+  if (hit) return hit.buf
+  const buf = fetch(url).then(async r => {
+    if (!r.ok) throw new Error(`Panorama download failed (${r.status})`)
+    return Buffer.from(await r.arrayBuffer())
+  })
+  buf.catch(() => panoCache.delete(url))
+  panoCache.set(url, { at: now, buf })
+  while (panoCache.size > 3) panoCache.delete(panoCache.keys().next().value!)
+  return buf
+}
+
 // ── Routes ───────────────────────────────────────────────────────────────────
 export default async function aiAssistantRoutes(fastify: FastifyInstance) {
   async function ownedScene(sceneId: string, userId: string) {
@@ -189,6 +220,27 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
       throw err
     }
     return { sceneId: scene.id, variant, look, alreadyRunning: false }
+  }
+
+  /**
+   * Matching another scene: its applied edits become references for the image
+   * model. Sends the error and returns null when the pick isn't usable.
+   */
+  async function loadReferences(reply: any, userId: string, scene: any, matchSceneId?: string): Promise<{ references: EditReference[] } | null> {
+    if (!matchSceneId) return { references: [] }
+    if (matchSceneId === scene.id) { reply.code(400).send({ statusMessage: 'Pick a different scene to match — this is the scene you are editing.' }); return null }
+    const match = await ownedScene(matchSceneId, userId)
+    if (!match || match.space_id !== scene.space_id) { reply.code(404).send({ statusMessage: 'The scene to match was not found in this tour.' }); return null }
+    let references: EditReference[]
+    try {
+      references = await matchReferences(fastify.s3, match.space_id, match.id, match.raw_image_url)
+    } catch (err: any) {
+      fastify.log.warn({ err: err.message, sceneId: match.id }, '[ai-image-edit] match references failed')
+      reply.code(503).send({ statusMessage: 'Could not load the edits to match — try again shortly. This edit wasn’t counted.' })
+      return null
+    }
+    if (!references.length) { reply.code(400).send({ statusMessage: `“${match.name || 'That scene'}” has no applied AI edits to match yet. Apply an edit there first.` }); return null }
+    return { references }
   }
 
   // Monthly allowance + what's used, for the editor's usage meter
@@ -457,20 +509,30 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
     if (!scene) return reply.code(404).send({ statusMessage: 'Scene not found' })
     if (!scene.raw_image_url || scene.status !== 'ready') return reply.code(400).send({ statusMessage: 'This photo is still processing — try again in a minute.' })
 
-    // Matching another scene: its applied edits go to the model as references.
-    // Checked before billing, so a bad pick costs nothing.
-    let references: EditReference[] = []
-    if (body.matchSceneId) {
-      if (body.matchSceneId === scene.id) return reply.code(400).send({ statusMessage: 'Pick a different scene to match — this is the scene you are editing.' })
-      const match = await ownedScene(body.matchSceneId, userId)
-      if (!match || match.space_id !== scene.space_id) return reply.code(404).send({ statusMessage: 'The scene to match was not found in this tour.' })
+    // Checked before billing, so a bad pick costs nothing
+    const refs = await loadReferences(reply, userId, scene, body.matchSceneId)
+    if (!refs) return
+    const references = refs.references
+
+    // A large area is edited in overlapping parts, one request per part
+    const plan = planArea(body.corners)
+    if (plan.tooLarge) return reply.code(400).send({ statusMessage: 'This area is too large to edit in one go, even in parts. Make it smaller or split it into two edits.' })
+    if (plan.parts.length > 1) {
       try {
-        references = await matchReferences(fastify.s3, match.space_id, match.id, match.raw_image_url)
+        const usage = await getAiUsage(fastify, userId)
+        const left = usage.imageEdits.limit === null ? Infinity : usage.imageEdits.limit - usage.imageEdits.used
+        if (left < plan.parts.length) {
+          return reply.code(429).send({ code: 'ai_limit', kind: 'image_edits', statusMessage: `This area needs ${plan.parts.length} photo edits (it is done in ${plan.parts.length} parts) and you have ${Math.max(0, left)} left this month. Make the area smaller.` })
+        }
+        const group = await startGroupEdit({
+          s3: fastify.s3, spaceId: scene.space_id, sceneId: scene.id, rawImageUrl: scene.raw_image_url,
+          corners: body.corners, plan, instruction: body.instruction, matchSceneId: body.matchSceneId,
+        })
+        return reply.send({ group })
       } catch (err: any) {
-        fastify.log.warn({ err: err.message, sceneId: match.id }, '[ai-image-edit] match references failed')
-        return reply.code(503).send({ statusMessage: 'Could not load the edits to match — try again shortly. This edit wasn’t counted.' })
+        fastify.log.warn({ err: err.message, sceneId: scene.id }, '[ai-image-edit] group start failed')
+        return reply.code(503).send({ statusMessage: 'Could not start the edit — try again shortly. Nothing was counted.' })
       }
-      if (!references.length) return reply.code(400).send({ statusMessage: `“${match.name || 'That scene'}” has no applied AI edits to match yet. Apply an edit there first.` })
     }
 
     let refund: () => Promise<void>
@@ -493,6 +555,105 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
       fastify.log.warn({ err: err.message, sceneId: scene.id }, '[ai-image-edit] preview failed')
       if (/declined/i.test(err.message)) return reply.code(422).send({ statusMessage: 'The image model couldn’t make that edit — try describing it differently. This edit wasn’t counted.' })
       return sendAiError(reply, err) ?? reply.code(503).send({ reason: failureReason(err), statusMessage: 'Photo edit failed — try again shortly. This edit wasn’t counted.' })
+    }
+  })
+
+  // ── Photo edit, large area: one part (billed as one photo edit) ───────────
+  fastify.post('/scenes/:sceneId/ai/image-edit/:editId/part/:index', {
+    preHandler: [fastify.authenticate],
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const userId = (req.user as any).sub
+    const params = parseWithSchema(reply, partParamsSchema, (req as any).params)
+    if (!params) return
+    const apiKey = process.env.GEMINI_API_KEY
+    if (!apiKey) return reply.code(503).send({ statusMessage: 'Photo editing requires GEMINI_API_KEY to be configured on the server.' })
+    const scene = await ownedScene(params.sceneId, userId)
+    if (!scene) return reply.code(404).send({ statusMessage: 'Scene not found' })
+
+    let plan
+    try { plan = await readPlan(fastify.s3, scene.space_id, scene.id, params.editId) } catch { return reply.code(404).send({ statusMessage: 'That edit was not found — start it again.' }) }
+    if (params.index >= plan.parts.length) return reply.code(400).send({ statusMessage: 'No such part.' })
+    if (plan.rawImageUrl !== scene.raw_image_url) return reply.code(409).send({ statusMessage: 'This photo has changed since the edit started — start it again.' })
+    const n = plan.parts.length
+    // A retry of a part that already finished costs nothing
+    if (await groupPartDone(fastify.s3, scene.space_id, scene.id, plan.editId, params.index)) {
+      return reply.send({ done: params.index + 1, parts: n, usage: await getAiUsage(fastify, userId) })
+    }
+    if (params.index > 0 && !(await groupPartDone(fastify.s3, scene.space_id, scene.id, plan.editId, params.index - 1))) {
+      return reply.code(409).send({ statusMessage: 'The parts must be edited in order.' })
+    }
+
+    const refs = await loadReferences(reply, userId, scene, plan.matchSceneId)
+    if (!refs) return
+
+    let refund: () => Promise<void>
+    try {
+      refund = await consumeAi(fastify, userId, 'image_edits')
+    } catch (err: any) {
+      return sendAiError(reply, err) ?? reply.code(500).send({ statusMessage: 'Could not check your AI allowance.' })
+    }
+    try {
+      await previewGroupPart({
+        s3: fastify.s3, apiKey, spaceId: scene.space_id, sceneId: scene.id,
+        spaceType: scene.properties?.property_type ?? null, plan, index: params.index, references: refs.references,
+      })
+      return reply.send({ done: params.index + 1, parts: n, usage: await getAiUsage(fastify, userId) })
+    } catch (err: any) {
+      await refund().catch(() => {})
+      fastify.log.warn({ err: err.message, sceneId: scene.id, part: params.index }, '[ai-image-edit] part failed')
+      if (/declined/i.test(err.message)) return reply.code(422).send({ statusMessage: `The image model couldn’t make part ${params.index + 1} of ${n} — try describing it differently. This part wasn’t counted.` })
+      return sendAiError(reply, err) ?? reply.code(503).send({ reason: failureReason(err), statusMessage: `Part ${params.index + 1} of ${n} failed — press Continue to retry it. This part wasn’t counted.` })
+    }
+  })
+
+  // ── Photo edit, large area: every part done → before/after to approve ─────
+  fastify.post('/scenes/:sceneId/ai/image-edit/:editId/finish', {
+    preHandler: [fastify.authenticate],
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const userId = (req.user as any).sub
+    const params = parseWithSchema(reply, editParamsSchema, (req as any).params)
+    if (!params) return
+    const scene = await ownedScene(params.sceneId, userId)
+    if (!scene) return reply.code(404).send({ statusMessage: 'Scene not found' })
+    let plan
+    try { plan = await readPlan(fastify.s3, scene.space_id, scene.id, params.editId) } catch { return reply.code(404).send({ statusMessage: 'That edit was not found — start it again.' }) }
+    const done = await Promise.all(plan.parts.map((_, i) => groupPartDone(fastify.s3, scene.space_id, scene.id, plan.editId, i)))
+    if (done.some(d => !d)) return reply.code(409).send({ statusMessage: 'Some parts are not done yet — press Continue.' })
+    try {
+      return reply.send({ ...(await finishGroupEdit({ s3: fastify.s3, spaceId: scene.space_id, sceneId: scene.id, plan })), usage: await getAiUsage(fastify, userId) })
+    } catch (err: any) {
+      fastify.log.warn({ err: err.message, sceneId: scene.id }, '[ai-image-edit] finish failed')
+      return reply.code(503).send({ statusMessage: 'Could not put the parts together — press Continue to try again. Nothing more is counted.' })
+    }
+  })
+
+  // ── Area check (free, no AI): the area outlined, and how it will be edited ─
+  // Lets the owner confirm, grow or shrink an area before spending a photo edit.
+  fastify.post('/scenes/:sceneId/ai/area-check', {
+    preHandler: [fastify.authenticate],
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const userId = (req.user as any).sub
+    const params = parseWithSchema(reply, sceneParamsSchema, (req as any).params)
+    if (!params) return
+    const body = parseWithSchema(reply, areaCheckBodySchema, req.body)
+    if (!body) return
+    const scene = await ownedScene(params.sceneId, userId)
+    if (!scene) return reply.code(404).send({ statusMessage: 'Scene not found' })
+    if (!scene.raw_image_url) return reply.code(400).send({ statusMessage: 'This photo is still processing.' })
+    const corners = body.scale ? scaleArea(body.corners, body.scale) : body.corners
+    try {
+      const { jpeg, plan } = await renderAreaCheck(await cachedPanorama(scene.raw_image_url), corners)
+      return reply.send({
+        corners, parts: plan.parts.length, tooLarge: plan.tooLarge,
+        widthDeg: Math.round(plan.widthDeg), heightDeg: Math.round(plan.heightDeg),
+        previewUrl: `data:image/jpeg;base64,${jpeg.toString('base64')}`,
+      })
+    } catch (err: any) {
+      fastify.log.warn({ err: err.message, sceneId: scene.id }, '[ai-image-edit] area check failed')
+      return reply.code(503).send({ statusMessage: 'Could not show the area right now.' })
     }
   })
 
