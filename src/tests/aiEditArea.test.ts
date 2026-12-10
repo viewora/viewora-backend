@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import sharp from 'sharp'
 
-import { planArea, regionSizeDeg, scaleArea, unionFootprint, overviewView, MAX_PARTS, PART_DEG, type SphericalPoint } from '../utils/aiEditArea.js'
+import { planArea, regionPoints, regionSizeDeg, scaleArea, unionFootprint, overviewView, MAX_PARTS, PART_DEG, type SphericalPoint } from '../utils/aiEditArea.js'
 import { compositeParts, renderAreaCheck, viewForRegion } from '../utils/aiImageEdit.js'
 
 const D = Math.PI / 180
@@ -91,4 +91,50 @@ test('renderAreaCheck returns an outlined preview and the plan', async () => {
   let reds = 0
   for (let i = 0; i < data.length; i += 3) if (data[i] > 200 && data[i + 1] < 90) reds++
   assert.ok(reds > 500, 'red outline drawn')
+})
+
+// ── Areas drawn on the flat whole-photo picture ('latlong') ─────────────────
+
+test('a flat-picture area is measured along its rows and columns, across the seam too', () => {
+  const s = regionSizeDeg(box(-60, 60, -10, 10), 'latlong')
+  assert.ok(Math.abs(s.widthDeg - 120) < 0.5 && Math.abs(s.heightDeg - 20) < 0.5)
+  // high up, a row of the same yaw span is shorter
+  assert.ok(regionSizeDeg(box(-60, 60, 50, 70), 'latlong').widthDeg < 80)
+  // crossing the back seam: 160° → -160° is a 40° span, not 320°
+  const seam = regionSizeDeg(box(160, -160, -10, 10), 'latlong')
+  assert.ok(Math.abs(seam.widthDeg - 40) < 0.5)
+})
+
+test('a tall flat-picture area (a wall from ceiling to floor) splits into rows', () => {
+  const plan = planArea(box(-20, 20, -70, 60), 'latlong')
+  assert.equal(plan.cols, 1)
+  assert.ok(plan.rows >= 3 && !plan.tooLarge)
+  for (const part of plan.parts) {
+    assert.ok(regionSizeDeg(part, 'latlong').heightDeg <= PART_DEG + 4)
+    assert.doesNotThrow(() => viewForRegion(regionPoints(part, 'latlong')))
+  }
+})
+
+test('Bigger / Smaller on a flat-picture area keeps its centre', () => {
+  const c = box(-20, 20, -10, 10)
+  const big = scaleArea(c, 1.5, 'latlong')
+  assert.ok(Math.abs(big[0].yaw / D + 30) < 0.01 && Math.abs(big[1].yaw / D - 30) < 0.01)
+  assert.ok(Math.abs(big[0].pitch / D - 15) < 0.01 && Math.abs(big[3].pitch / D + 15) < 0.01)
+})
+
+test('an edit of a flat-picture area lands inside it, not above its top row', async () => {
+  const W = 1440, H = 720
+  const raw = await sharp({ create: { width: W, height: H, channels: 3, background: { r: 120, g: 120, b: 120 } } }).jpeg().toBuffer()
+  const plan = planArea(box(-60, 60, 30, 50), 'latlong')
+  const parts = plan.parts.map(c => viewForRegion(regionPoints(c, 'latlong')))
+  const red = await sharp({ create: { width: 1024, height: 1024, channels: 3, background: { r: 230, g: 20, b: 20 } } }).jpeg().toBuffer()
+  const out = await compositeParts(raw, parts, parts.map(() => red))
+  const { data } = await sharp(out).raw().toBuffer({ resolveWithObject: true })
+  const px = (yawDeg: number, pitchDeg: number) => {
+    const x = Math.round((yawDeg / 360 + 0.5) * W), y = Math.round((0.5 - pitchDeg / 180) * H)
+    return data[(y * W + x) * 3]
+  }
+  for (const [yaw, pitch] of [[0, 40], [-55, 32], [55, 48], [0, 31]]) assert.ok(px(yaw, pitch) > 200, `edited at ${yaw},${pitch}`)
+  assert.ok(Math.abs(px(0, 62) - 120) < 10, 'above the top row untouched')
+  assert.ok(Math.abs(px(0, 15) - 120) < 10, 'below the bottom row untouched')
 })

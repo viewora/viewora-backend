@@ -61,6 +61,8 @@ const imageEditBodySchema = z.object({
   corners:      z.array(sphericalPoint).length(4),
   // Another scene of the same tour whose applied edits this one must match
   matchSceneId: z.string().uuid().optional(),
+  // 'latlong' = drawn on the flat whole-photo picture (see aiEditArea.ts)
+  shape:        z.enum(['view', 'latlong']).optional(),
 })
 const qualityBodySchema = z.object({
   look: z.enum(PANORAMA_QUALITY_LOOKS as [PanoramaQualityLook, ...PanoramaQualityLook[]]),
@@ -73,6 +75,7 @@ const qualityBatchStatusSchema = z.object({
 
 const areaCheckBodySchema = z.object({
   corners: z.array(sphericalPoint).length(4),
+  shape:   z.enum(['view', 'latlong']).optional(),
   // Bigger / Smaller: grow or shrink the area about its centre first
   scale:   z.number().min(0.5).max(2).optional(),
 })
@@ -515,7 +518,7 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
     const references = refs.references
 
     // A large area is edited in overlapping parts, one request per part
-    const plan = planArea(body.corners)
+    const plan = planArea(body.corners, body.shape)
     if (plan.tooLarge) return reply.code(400).send({ statusMessage: 'This area is too large to edit in one go, even in parts. Make it smaller or split it into two edits.' })
     if (plan.parts.length > 1) {
       try {
@@ -526,7 +529,7 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
         }
         const group = await startGroupEdit({
           s3: fastify.s3, spaceId: scene.space_id, sceneId: scene.id, rawImageUrl: scene.raw_image_url,
-          corners: body.corners, plan, instruction: body.instruction, matchSceneId: body.matchSceneId,
+          corners: body.corners, shape: body.shape, plan, instruction: body.instruction, matchSceneId: body.matchSceneId,
         })
         return reply.send({ group })
       } catch (err: any) {
@@ -546,7 +549,7 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
       const result = await previewEdit({
         s3: fastify.s3, apiKey,
         spaceId: scene.space_id, sceneId: scene.id, spaceType: scene.properties?.property_type ?? null,
-        rawImageUrl: scene.raw_image_url, corners: body.corners, instruction: body.instruction,
+        rawImageUrl: scene.raw_image_url, corners: body.corners, shape: body.shape, instruction: body.instruction,
         references, matchSceneId: body.matchSceneId,
       })
       return reply.send({ ...result, usage: await getAiUsage(fastify, userId) })
@@ -643,9 +646,9 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
     const scene = await ownedScene(params.sceneId, userId)
     if (!scene) return reply.code(404).send({ statusMessage: 'Scene not found' })
     if (!scene.raw_image_url) return reply.code(400).send({ statusMessage: 'This photo is still processing.' })
-    const corners = body.scale ? scaleArea(body.corners, body.scale) : body.corners
+    const corners = body.scale ? scaleArea(body.corners, body.scale, body.shape) : body.corners
     try {
-      const { jpeg, plan } = await renderAreaCheck(await cachedPanorama(scene.raw_image_url), corners)
+      const { jpeg, plan } = await renderAreaCheck(await cachedPanorama(scene.raw_image_url), corners, body.shape)
       return reply.send({
         corners, parts: plan.parts.length, tooLarge: plan.tooLarge,
         widthDeg: Math.round(plan.widthDeg), heightDeg: Math.round(plan.heightDeg),

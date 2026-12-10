@@ -3,7 +3,7 @@ import sharp from 'sharp'
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { generateGeminiImage } from './gemini.js'
 import { industryFor } from './industry.js'
-import { areaOutline, overviewView, planArea, unionFootprint, type AreaPlan } from './aiEditArea.js'
+import { areaOutline, overviewView, planArea, regionPoints, unionFootprint, type AreaPlan, type AreaShape } from './aiEditArea.js'
 import {
   type EquirectSource, type ViewSpec,
   extractFootprint, renderPerspective, rgbToJpeg, sphericalToViewPixel,
@@ -52,6 +52,7 @@ export type GroupPlan = {
   createdAt:     string
   matchSceneId?: string
   corners:       SphericalPoint[]
+  shape?:        AreaShape
   parts:         Array<{ corners: SphericalPoint[]; view: ViewSpec; mask: EditMeta['mask'] }>
 }
 
@@ -198,6 +199,7 @@ export async function previewEdit(opts: {
   spaceType:   string | null
   rawImageUrl: string
   corners:     SphericalPoint[]
+  shape?:      AreaShape
   instruction: string
   references?:   EditReference[]
   matchSceneId?: string
@@ -205,7 +207,7 @@ export async function previewEdit(opts: {
   const raw  = await download(opts.rawImageUrl)
   const meta = await sharp(raw, { limitInputPixels: false }).metadata()
   const fullW = meta.width!, fullH = meta.height!
-  const { view, mask } = viewForRegion(opts.corners)
+  const { view, mask } = viewForRegion(regionPoints(opts.corners, opts.shape))
 
   const src    = await extractFootprint(raw, fullW, fullH, viewFootprint(view, fullW, fullH))
   const { beforeJpeg, afterJpeg } = await editCrop({
@@ -262,14 +264,14 @@ async function exists(s3: S3Client, key: string): Promise<boolean> {
 /** Starts a part-by-part edit. Nothing is generated (or billed) yet. */
 export async function startGroupEdit(opts: {
   s3: S3Client; spaceId: string; sceneId: string; rawImageUrl: string
-  corners: SphericalPoint[]; plan: AreaPlan; instruction: string; matchSceneId?: string
+  corners: SphericalPoint[]; shape?: AreaShape; plan: AreaPlan; instruction: string; matchSceneId?: string
 }) {
   const editId = randomUUID()
   const plan: GroupPlan = {
     editId, sceneId: opts.sceneId, rawImageUrl: opts.rawImageUrl, instruction: opts.instruction,
-    createdAt: new Date().toISOString(), corners: opts.corners,
+    createdAt: new Date().toISOString(), corners: opts.corners, shape: opts.shape ?? 'view',
     ...(opts.matchSceneId ? { matchSceneId: opts.matchSceneId } : {}),
-    parts: opts.plan.parts.map(corners => ({ corners, ...viewForRegion(corners) })),
+    parts: opts.plan.parts.map(corners => ({ corners, ...viewForRegion(regionPoints(corners, opts.shape)) })),
   }
   await put(opts.s3, `${editPrefix(opts.spaceId, opts.sceneId, editId)}/plan.json`, Buffer.from(JSON.stringify(plan)), 'application/json')
   return { editId, parts: plan.parts.length }
@@ -317,7 +319,7 @@ export async function finishGroupEdit(opts: { s3: S3Client; spaceId: string; sce
   const raw  = await download(plan.rawImageUrl)
   const info = await sharp(raw, { limitInputPixels: false }).metadata()
   const fullW = info.width!, fullH = info.height!
-  const view  = overviewView(plan.corners, CROP_SIZE)
+  const view  = overviewView(plan.corners, CROP_SIZE, plan.shape)
   const patch = await extractFootprint(raw, fullW, fullH, viewFootprint(view, fullW, fullH))
   const beforeJpeg = await rgbToJpeg(renderPerspective(patch, view), CROP_SIZE, 92)
   for (let j = 0; j < afters.length; j++) {
@@ -325,7 +327,7 @@ export async function finishGroupEdit(opts: { s3: S3Client; spaceId: string; sce
   }
   const afterJpeg = await rgbToJpeg(renderPerspective(patch, view), CROP_SIZE, 92)
 
-  const px = areaOutline(plan.corners, 8).map(p => sphericalToViewPixel(view, p.yaw, p.pitch)).filter(Boolean) as Array<{ u: number; v: number }>
+  const px = areaOutline(plan.corners, 8, plan.shape).map(p => sphericalToViewPixel(view, p.yaw, p.pitch)).filter(Boolean) as Array<{ u: number; v: number }>
   const clamp = (n: number) => Math.max(0, Math.min(CROP_SIZE, n))
   const meta: EditMeta = {
     editId: plan.editId, sceneId: plan.sceneId, rawImageUrl: plan.rawImageUrl, view,
@@ -347,12 +349,12 @@ export async function finishGroupEdit(opts: { s3: S3Client; spaceId: string; sce
 const AREA_PREVIEW_SIZE = 640
 
 /** The area outlined in red on a flat view (part boundaries dashed white), and how it will be edited. */
-export async function renderAreaCheck(raw: Buffer, corners: SphericalPoint[]) {
-  const plan = planArea(corners)
+export async function renderAreaCheck(raw: Buffer, corners: SphericalPoint[], shape: AreaShape = 'view') {
+  const plan = planArea(corners, shape)
   const info = await sharp(raw, { limitInputPixels: false }).metadata()
   const fullW = info.width!, fullH = info.height!
   const S = AREA_PREVIEW_SIZE
-  const view = overviewView(corners, S)
+  const view = overviewView(corners, S, shape)
   const patch = await extractFootprint(raw, fullW, fullH, viewFootprint(view, fullW, fullH))
   const rgb = renderPerspective(patch, view)
 
@@ -367,9 +369,9 @@ export async function renderAreaCheck(raw: Buffer, corners: SphericalPoint[]) {
     }
   }
   if (plan.parts.length > 1) {
-    for (const part of plan.parts) areaOutline(part, 96).forEach((p, i) => { if (i % 6 < 3) dot(p, 1, [255, 255, 255]) })
+    for (const part of plan.parts) areaOutline(part, 96, shape).forEach((p, i) => { if (i % 6 < 3) dot(p, 1, [255, 255, 255]) })
   }
-  for (const p of areaOutline(corners, 160)) dot(p, 1, [255, 40, 40])
+  for (const p of areaOutline(corners, 160, shape)) dot(p, 1, [255, 40, 40])
 
   const jpeg = await sharp(rgb, { raw: { width: S, height: S, channels: 3 } }).jpeg({ quality: 80 }).toBuffer()
   return { jpeg, plan }

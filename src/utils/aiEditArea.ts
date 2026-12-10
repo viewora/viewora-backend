@@ -12,6 +12,13 @@ import { type ViewSpec, sphericalToViewPixel, viewPixelToSpherical } from './pan
 export type SphericalPoint = { yaw: number; pitch: number }
 type Vec = [number, number, number]
 
+/**
+ * How the area's edges run between its corners.
+ * - 'view':    straight lines on screen (great circles) — a box drawn in the normal 3D view.
+ * - 'latlong': constant yaw and constant pitch — a box drawn on the flat, whole-photo picture.
+ */
+export type AreaShape = 'view' | 'latlong'
+
 const DEG = Math.PI / 180
 
 /** Areas up to this size (either side) are edited in one go. */
@@ -41,7 +48,13 @@ function angle(a: SphericalPoint, b: SphericalPoint): number {
 }
 
 /** Width and height of an area in degrees (the longer of each pair of opposite edges). */
-export function regionSizeDeg(c: SphericalPoint[]) {
+export function regionSizeDeg(c: SphericalPoint[], shape: AreaShape = 'view') {
+  if (shape === 'latlong') {
+    const { span, top, bottom } = latlong(c)
+    // Widest along the row nearest the horizon
+    const nearest = top >= 0 && bottom <= 0 ? 0 : Math.min(Math.abs(top), Math.abs(bottom))
+    return { widthDeg: span * Math.cos(nearest) / DEG, heightDeg: Math.abs(top - bottom) / DEG }
+  }
   // Through the middle as well as along the edges: a wide box bulges, so it
   // is wider across its middle than along its top and bottom
   const k = [0, 0.5, 1]
@@ -65,9 +78,36 @@ function slerp(a: Vec, b: Vec, s: number): Vec {
  * then between them, on great circles. The edges of a box drawn on screen are
  * great circles, so this follows the drawn box exactly and spaces parts evenly.
  */
-function at(c: SphericalPoint[], s: number, t: number): SphericalPoint {
+function at(c: SphericalPoint[], s: number, t: number, shape: AreaShape = 'view'): SphericalPoint {
+  if (shape === 'latlong') {
+    const { yaw0, span, top, bottom } = latlong(c)
+    return { yaw: wrap(yaw0 + span * s), pitch: top + (bottom - top) * t }
+  }
   const [tl, tr, br, bl] = c.map(toVec)
   return fromVec(slerp(slerp(tl, tr, s), slerp(bl, br, s), t))
+}
+
+function wrap(a: number): number {
+  let r = a % (2 * Math.PI)
+  if (r > Math.PI) r -= 2 * Math.PI
+  if (r < -Math.PI) r += 2 * Math.PI
+  return r
+}
+
+/** A flat-picture box: left yaw, how far right it spans (crossing the seam is fine), top and bottom pitch. */
+function latlong(c: SphericalPoint[]) {
+  const yaw0 = c[0].yaw
+  const span = ((c[1].yaw - yaw0) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI)
+  return { yaw0, span, top: c[0].pitch, bottom: c[3].pitch }
+}
+
+/**
+ * Points that bound the area, for framing a crop around it: the corners for a
+ * screen box (its edges are straight in any flat view), edge samples for a
+ * flat-picture box (its top and bottom curve in a flat view).
+ */
+export function regionPoints(corners: SphericalPoint[], shape: AreaShape = 'view'): SphericalPoint[] {
+  return shape === 'view' ? corners : areaOutline(corners, 4, shape)
 }
 
 /** How many pieces a side of `deg` needs so each is ≤ PART_DEG with OVERLAP_DEG shared. */
@@ -89,36 +129,44 @@ export type AreaPlan = { parts: SphericalPoint[][]; cols: number; rows: number; 
  * Cuts an area into overlapping parts, row by row from the top-left, so each
  * part fits one image-model edit. One part when the area is small enough.
  */
-export function planArea(corners: SphericalPoint[]): AreaPlan {
-  const { widthDeg, heightDeg } = regionSizeDeg(corners)
+export function planArea(corners: SphericalPoint[], shape: AreaShape = 'view'): AreaPlan {
+  const { widthDeg, heightDeg } = regionSizeDeg(corners, shape)
   const cols = piecesFor(widthDeg), rows = piecesFor(heightDeg)
   const tooLarge = cols * rows > MAX_PARTS || widthDeg > 170 || heightDeg > 170
   if (cols === 1 && rows === 1) return { parts: [corners], cols, rows, widthDeg, heightDeg, tooLarge }
   const parts: SphericalPoint[][] = []
   for (const [t0, t1] of ranges(rows, heightDeg)) {
     for (const [s0, s1] of ranges(cols, widthDeg)) {
-      parts.push([at(corners, s0, t0), at(corners, s1, t0), at(corners, s1, t1), at(corners, s0, t1)])
+      parts.push([at(corners, s0, t0, shape), at(corners, s1, t0, shape), at(corners, s1, t1, shape), at(corners, s0, t1, shape)])
     }
   }
   return { parts, cols, rows, widthDeg, heightDeg, tooLarge }
 }
 
 /** A camera that shows the whole area with a little margin (for the owner to look at). */
-export function overviewView(corners: SphericalPoint[], size: number): ViewSpec {
-  const vs  = corners.map(toVec)
-  const sum = vs.reduce((a, v) => [a[0] + v[0], a[1] + v[1], a[2] + v[2]] as Vec, [0, 0, 0] as Vec)
+export function overviewView(corners: SphericalPoint[], size: number, shape: AreaShape = 'view'): ViewSpec {
+  // Points all round the edge: for wide areas the edge middles stick out further than the corners
+  const pts = areaOutline(corners, 4, shape)
+  const sum = pts.map(toVec).reduce((a, v) => [a[0] + v[0], a[1] + v[1], a[2] + v[2]] as Vec, [0, 0, 0] as Vec)
   const centre = fromVec(sum)
   const c = toVec(centre)
-  // Edge midpoints too: for wide areas they stick out further than the corners
-  const pts = [...corners, at(corners, 0.5, 0), at(corners, 1, 0.5), at(corners, 0.5, 1), at(corners, 0, 0.5)]
   const maxAngle = Math.max(...pts.map(p => { const v = toVec(p); return Math.acos(Math.max(-1, Math.min(1, v[0] * c[0] + v[1] * c[1] + v[2] * c[2]))) }))
   const fovDeg = Math.min(OVERVIEW_MAX_FOV_DEG, Math.max(30, 2 * maxAngle * OVERVIEW_MARGIN / DEG))
   return { ...centre, fovDeg, size }
 }
 
 /** Grows (> 1) or shrinks (< 1) an area about its centre, as seen from the panorama centre. */
-export function scaleArea(corners: SphericalPoint[], factor: number): SphericalPoint[] {
+export function scaleArea(corners: SphericalPoint[], factor: number, shape: AreaShape = 'view'): SphericalPoint[] {
   const f = Math.max(0.5, Math.min(2, factor))
+  if (shape === 'latlong') {
+    const { yaw0, span, top, bottom } = latlong(corners)
+    const mid = yaw0 + span / 2, half = Math.min(Math.PI * 0.95, span * f) / 2
+    const pc = (top + bottom) / 2, ph = Math.abs(top - bottom) * f / 2
+    const lim = Math.PI / 2 - 0.01
+    const t = Math.min(lim, pc + ph), b = Math.max(-lim, pc - ph)
+    const l = wrap(mid - half), r = wrap(mid + half)
+    return [{ yaw: l, pitch: t }, { yaw: r, pitch: t }, { yaw: r, pitch: b }, { yaw: l, pitch: b }]
+  }
   // Work in a wide flat view centred on the area, where scaling is a plain zoom
   const view = { ...overviewView(corners, 1000), fovDeg: 150 }
   const px = corners.map(p => sphericalToViewPixel(view, p.yaw, p.pitch))
@@ -128,13 +176,13 @@ export function scaleArea(corners: SphericalPoint[], factor: number): SphericalP
 }
 
 /** Points along the quad's edges, for drawing its outline. */
-export function areaOutline(corners: SphericalPoint[], perEdge = 64): SphericalPoint[] {
+export function areaOutline(corners: SphericalPoint[], perEdge = 64, shape: AreaShape = 'view'): SphericalPoint[] {
   const out: SphericalPoint[] = []
   const edges: Array<[number, number, number, number]> = [[0, 0, 1, 0], [1, 0, 1, 1], [1, 1, 0, 1], [0, 1, 0, 0]]
   for (const [s0, t0, s1, t1] of edges) {
     for (let i = 0; i < perEdge; i++) {
       const k = i / perEdge
-      out.push(at(corners, s0 + (s1 - s0) * k, t0 + (t1 - t0) * k))
+      out.push(at(corners, s0 + (s1 - s0) * k, t0 + (t1 - t0) * k, shape))
     }
   }
   return out
