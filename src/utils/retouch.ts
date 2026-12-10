@@ -150,7 +150,7 @@ export function retouchConfigured(): boolean {
   return !!(process.env.RETOUCH_WORKER_URL && process.env.RETOUCH_SECRET)
 }
 
-function workerUrl(path: string) {
+export function workerUrl(path: string) {
   return `${process.env.RETOUCH_WORKER_URL!.replace(/\/+$/, '')}${path}`
 }
 
@@ -160,13 +160,16 @@ export function wakeWorker(): void {
   fetch(workerUrl('/health'), { signal: AbortSignal.timeout(5000) }).catch(() => {})
 }
 
-/** Waits until the worker answers with its model loaded (a sleeping service takes ~20–40 s to boot). */
-async function waitReady(deadlineMs: number) {
+/**
+ * Waits until the worker answers (a sleeping service takes ~20–40 s to boot).
+ * Erase also needs its model loaded; Light doesn't use one.
+ */
+export async function waitReady(deadlineMs: number, needModel = true) {
   let lastErr = 'no answer'
   while (Date.now() < deadlineMs) {
     try {
       const r = await fetch(workerUrl('/health'), { signal: AbortSignal.timeout(5000) })
-      if (r.ok && (await r.json() as any).model) return
+      if (r.ok && (!needModel || (await r.json() as any).model)) return
       lastErr = `health ${r.status}`
     } catch (e: any) { lastErr = e?.message ?? String(e) }
     await new Promise(res => setTimeout(res, 2000))

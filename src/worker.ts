@@ -12,6 +12,7 @@ import { processTileScene } from './utils/tile-processor.js'
 import { queueRetileScenes } from './utils/retile.js'
 import { applyEdit, editPanoramaUrl } from './utils/aiImageEdit.js'
 import { applySession, readMeta, retouchPanoramaKey } from './utils/retouch.js'
+import { applyLight, lightPanoramaKey, readLightMeta, type LightParams } from './utils/light.js'
 import { mediaDomain } from './utils/aiImageEdit.js'
 import { processSpinLook, queueSpinLookBackfill, r2HasCopies, SPIN_LOOK_JOB, type SpinLookJob } from './utils/spinLookJob.js'
 import {
@@ -289,6 +290,40 @@ async function processUploadJob(job: any) {
           return
         }
         await applySession(fastify.s3, meta)
+        await fastify.supabase.from('scenes').update({
+          raw_image_url:          newRaw,
+          original_raw_image_url: scene.original_raw_image_url ?? scene.raw_image_url,
+        }).eq('id', sceneId)
+      }
+      await processTileScene(fastify.s3, fastify.supabase, { sceneId, rawImageUrl: newRaw, spaceId, variant }, redis)
+    } catch (err) {
+      if (finalAttempt) await refundAiUsage(fastify, userId, 'image_edits').catch(() => {})
+      throw err
+    }
+    return
+  }
+
+  // Light: the full panorama with the owner's brightness settings, then re-tile.
+  if (job.name === 'light-apply') {
+    const { sceneId, spaceId, sessionId, userId, params, variant } =
+      job.data as { sceneId: string; spaceId: string; sessionId: string; userId: string; params: LightParams; variant: string }
+    const finalAttempt = job.attemptsMade + 1 >= (job.opts?.attempts ?? 1)
+    try {
+      const { data: scene } = await fastify.supabase
+        .from('scenes').select('raw_image_url, original_raw_image_url').eq('id', sceneId).single()
+      if (!scene) return   // scene deleted meanwhile
+      const meta = await readLightMeta(fastify.s3, spaceId, sceneId, sessionId)
+      if (!meta) throw new Error('light session missing')
+
+      const newRaw = `${mediaDomain()}/${lightPanoramaKey(meta, params)}`
+      if (scene.raw_image_url !== newRaw) {
+        if (scene.raw_image_url !== meta.rawImageUrl) {
+          // The photo changed after the owner pressed Save: don't apply to a different image
+          await refundAiUsage(fastify, userId, 'image_edits').catch(() => {})
+          fastify.log.warn({ sceneId, sessionId }, '[light] photo changed before apply; dropped and refunded')
+          return
+        }
+        await applyLight(fastify.s3, meta, params)
         await fastify.supabase.from('scenes').update({
           raw_image_url:          newRaw,
           original_raw_image_url: scene.original_raw_image_url ?? scene.raw_image_url,

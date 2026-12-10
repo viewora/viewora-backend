@@ -38,6 +38,26 @@ Editor: Save to photo
 | Grain match | ring of 2% around the brush | adds back only the missing fine texture, so fills don't look smooth or plasticky |
 | Largest brush | 60% of the view | beyond that the result is mostly invented: zoom out or brush less |
 
+## Light (light.py): brighten dark photos, tone down glare
+
+No model: local tone mapping in linear light. The photo is split into a smooth
+brightness map (edge-aware guided filter, so a bright door and the dark wall
+beside it stay separate, with no halo) and the detail on top. Only the map moves,
+so texture stays real and colours keep their ratios. On a 360° photo the left and
+right edges are joined and the poles are weighted by the area they really cover.
+
+| Setting | Value | Why |
+|---|---|---|
+| Brightness | −1 to +1.5 stops | the whole photo |
+| Shadows | regions darker than linear 0.16, up to +2 stops | lifts dark corners, keeps blacks deep |
+| Highlights | regions brighter than linear 0.40, up to −1.6 stops | glare, haze, bright doors and windows |
+| Pure white | spared completely | nothing under it to recover; Erase rebuilds it |
+| Brightness map | always 4096 px | the saved photo matches the preview (measured: 1.2/255 apart) |
+| Auto | targets linear 0.20; leaves a photo within 0.35 stops alone | never "fixes" a good photo |
+| Colour noise | smoothed where shadows were lifted | lifting a dark corner also lifts its noise |
+
+Measured on a 71 MP photo, 8 threads: preview ~2 s, full photo ~10–16 s.
+
 ## Railway setup (once)
 
 1. **New service** from the `viewora-backend` repo. Root directory: `retouch-worker`.
