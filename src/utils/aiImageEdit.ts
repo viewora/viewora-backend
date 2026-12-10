@@ -36,7 +36,15 @@ export type EditMeta = {
   mask:        { x0: number; y0: number; x1: number; y1: number }   // crop pixels
   instruction: string
   createdAt:   string
+  /** Set when the edit copied the look of another scene's edits (see matchReferences). */
+  matchSceneId?: string
 }
+
+/** An earlier, applied edit whose result a new edit should match. */
+export type EditReference = { jpeg: Buffer; instruction: string }
+
+/** At most this many earlier edits are sent as references (newest first). */
+export const MAX_REFERENCES = 3
 
 function mediaDomain(): string {
   return process.env.MEDIA_DOMAIN || `https://pub-${process.env.R2_ACCOUNT_ID}.r2.dev`
@@ -131,6 +139,8 @@ export async function previewEdit(opts: {
   rawImageUrl: string
   corners:     SphericalPoint[]
   instruction: string
+  references?:   EditReference[]
+  matchSceneId?: string
 }) {
   const raw  = await download(opts.rawImageUrl)
   const meta = await sharp(raw, { limitInputPixels: false }).metadata()
@@ -143,6 +153,7 @@ export async function previewEdit(opts: {
   const refJpeg    = await rgbToJpeg(outlined(before, mask), CROP_SIZE, 85)
 
   const industry = industryFor(opts.spaceType).label
+  const refs = (opts.references ?? []).slice(0, MAX_REFERENCES)
   const editedRaw = await generateGeminiImage({
     apiKey: opts.apiKey,
     parts: [
@@ -152,12 +163,17 @@ export async function previewEdit(opts: {
         `Edit IMAGE 1: ${opts.instruction}`,
         'Change ONLY what is inside the red rectangle. Everything outside it must stay exactly as it is — same framing, perspective, lighting, colours and grain.',
         'The result must be photorealistic and match the room\'s lighting and camera perspective. Do NOT draw the red rectangle in the output.',
+        ...matchPrompt(refs),
         'Return one image, the same framing as IMAGE 1.',
       ].join('\n') },
       { text: 'IMAGE 1:' },
       { inline_data: { mime_type: 'image/jpeg', data: beforeJpeg.toString('base64') } },
       { text: 'IMAGE 2:' },
       { inline_data: { mime_type: 'image/jpeg', data: refJpeg.toString('base64') } },
+      ...refs.flatMap((r, i) => [
+        { text: `REFERENCE ${i + 1} (made with: "${r.instruction.slice(0, 300)}"):` },
+        { inline_data: { mime_type: 'image/jpeg', data: r.jpeg.toString('base64') } },
+      ]),
     ],
   })
   // Models may return a different size — normalise to the crop grid
@@ -168,6 +184,7 @@ export async function previewEdit(opts: {
   const editMeta: EditMeta = {
     editId, sceneId: opts.sceneId, rawImageUrl: opts.rawImageUrl, view, mask,
     instruction: opts.instruction, createdAt: new Date().toISOString(),
+    ...(opts.matchSceneId ? { matchSceneId: opts.matchSceneId } : {}),
   }
   const [beforeUrl, afterUrl] = await Promise.all([
     put(opts.s3, `${prefix}/before.jpg`, beforeJpeg, 'image/jpeg'),
@@ -175,6 +192,70 @@ export async function previewEdit(opts: {
     put(opts.s3, `${prefix}/meta.json`,  Buffer.from(JSON.stringify(editMeta)), 'application/json'),
   ])
   return { editId, beforeUrl, afterUrl }
+}
+
+/**
+ * Prompt lines for an edit that must match earlier edits made in another scene
+ * of the same place (e.g. trees planted in front of a building, seen from two
+ * spots). The references are the earlier edits' results, so the model copies
+ * what was added: the real objects, re-seen from this photo's own camera.
+ */
+export function matchPrompt(refs: Array<Pick<EditReference, 'instruction'>>): string[] {
+  if (!refs.length) return []
+  const n = refs.length === 1 ? 'The REFERENCE image shows' : `The ${refs.length} REFERENCE images show`
+  return [
+    `${n} edits already made to ANOTHER photo of the same place, taken from a different camera position.`,
+    'Whatever you add or change inside the red rectangle must look like the SAME real things seen from this photo\'s position:',
+    'the same kinds of trees, plants and objects, with the same trunks and bark, leaf colour, density and height, the same ground finish and materials.',
+    'Do NOT copy the reference framing, angle or composition. Keep IMAGE 1\'s camera, perspective and lighting; only the look of what is added must match.',
+  ]
+}
+
+/** R2 key of an edited panorama, or null when the URL isn't one (e.g. the original upload). */
+export function editIdFromPanoramaUrl(url: string | null | undefined): string | null {
+  const m = /\/ai-edits\/([0-9a-f-]{36})\/panorama\.jpg$/i.exec(url ?? '')
+  return m ? m[1] : null
+}
+
+export type AppliedEdit = { editId: string; instruction: string; afterUrl: string; beforeUrl: string; createdAt: string }
+
+/**
+ * The edits currently baked into a scene's photo, newest first. Each applied
+ * edit's photo is `…/ai-edits/<id>/panorama.jpg`, and its meta.json records the
+ * photo it was made on, so the chain is walked back to the original upload —
+ * nothing extra is stored. A restore to the original empties the list.
+ */
+export async function appliedEdits(s3: S3Client, spaceId: string, sceneId: string, rawImageUrl: string | null, max = 8): Promise<AppliedEdit[]> {
+  const out: AppliedEdit[] = []
+  let url = rawImageUrl
+  const seen = new Set<string>()
+  while (out.length < max) {
+    const editId = editIdFromPanoramaUrl(url)
+    if (!editId || seen.has(editId)) break
+    seen.add(editId)
+    const prefix = editPrefix(spaceId, sceneId, editId)
+    let meta: EditMeta
+    try {
+      meta = JSON.parse((await get(s3, `${prefix}/meta.json`)).toString()) as EditMeta
+    } catch {
+      break   // meta missing: stop rather than guess
+    }
+    out.push({
+      editId, instruction: meta.instruction, createdAt: meta.createdAt,
+      afterUrl: `${mediaDomain()}/${prefix}/after.jpg`, beforeUrl: `${mediaDomain()}/${prefix}/before.jpg`,
+    })
+    url = meta.rawImageUrl
+  }
+  return out
+}
+
+/** The newest applied edits of a scene, as references for matching them in another scene. */
+export async function matchReferences(s3: S3Client, spaceId: string, sceneId: string, rawImageUrl: string | null): Promise<EditReference[]> {
+  const edits = await appliedEdits(s3, spaceId, sceneId, rawImageUrl, MAX_REFERENCES)
+  return Promise.all(edits.map(async e => ({
+    instruction: e.instruction,
+    jpeg: await get(s3, `${editPrefix(spaceId, sceneId, e.editId)}/after.jpg`),
+  })))
 }
 
 /** Projects an approved edit onto the full panorama. Returns the new panorama's public URL. */

@@ -6,7 +6,7 @@ import { parseWithSchema } from '../utils/validation.js'
 import { generateGemini, parseGeminiJson, failureReason, type GeminiPart } from '../utils/gemini.js'
 import { industryBrief } from '../utils/industry.js'
 import { consumeAi, getAiUsage, AiLimitError } from '../utils/aiUsage.js'
-import { previewEdit, renderRegionPreview } from '../utils/aiImageEdit.js'
+import { appliedEdits, matchReferences, previewEdit, renderRegionPreview, type EditReference } from '../utils/aiImageEdit.js'
 import { decodeEquirect, renderPanoViews, rgbToJpeg, yawPitchToViewPoint, VIEW_YAWS_DEG } from '../utils/panoViews.js'
 import { clean, toProposals, MAX_ACTIONS, type Ctx } from '../utils/aiProposals.js'
 import { checkUserQuota } from '../utils/quotas.js'
@@ -50,8 +50,10 @@ const assistantBodySchema = z.object({
   .refine(b => b.scope !== 'region' || !!b.region, { message: 'region is required for area prompts' })
 
 const imageEditBodySchema = z.object({
-  instruction: z.string().trim().min(3).max(500),
-  corners:     z.array(sphericalPoint).length(4),
+  instruction:  z.string().trim().min(3).max(500),
+  corners:      z.array(sphericalPoint).length(4),
+  // Another scene of the same tour whose applied edits this one must match
+  matchSceneId: z.string().uuid().optional(),
 })
 const qualityBodySchema = z.object({
   look: z.enum(PANORAMA_QUALITY_LOOKS as [PanoramaQualityLook, ...PanoramaQualityLook[]]),
@@ -447,6 +449,22 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
     if (!scene) return reply.code(404).send({ statusMessage: 'Scene not found' })
     if (!scene.raw_image_url || scene.status !== 'ready') return reply.code(400).send({ statusMessage: 'This photo is still processing — try again in a minute.' })
 
+    // Matching another scene: its applied edits go to the model as references.
+    // Checked before billing, so a bad pick costs nothing.
+    let references: EditReference[] = []
+    if (body.matchSceneId) {
+      if (body.matchSceneId === scene.id) return reply.code(400).send({ statusMessage: 'Pick a different scene to match — this is the scene you are editing.' })
+      const match = await ownedScene(body.matchSceneId, userId)
+      if (!match || match.space_id !== scene.space_id) return reply.code(404).send({ statusMessage: 'The scene to match was not found in this tour.' })
+      try {
+        references = await matchReferences(fastify.s3, match.space_id, match.id, match.raw_image_url)
+      } catch (err: any) {
+        fastify.log.warn({ err: err.message, sceneId: match.id }, '[ai-image-edit] match references failed')
+        return reply.code(503).send({ statusMessage: 'Could not load the edits to match — try again shortly. This edit wasn’t counted.' })
+      }
+      if (!references.length) return reply.code(400).send({ statusMessage: `“${match.name || 'That scene'}” has no applied AI edits to match yet. Apply an edit there first.` })
+    }
+
     let refund: () => Promise<void>
     try {
       refund = await consumeAi(fastify, userId, 'image_edits')
@@ -459,6 +477,7 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
         s3: fastify.s3, apiKey,
         spaceId: scene.space_id, sceneId: scene.id, spaceType: scene.properties?.property_type ?? null,
         rawImageUrl: scene.raw_image_url, corners: body.corners, instruction: body.instruction,
+        references, matchSceneId: body.matchSceneId,
       })
       return reply.send({ ...result, usage: await getAiUsage(fastify, userId) })
     } catch (err: any) {
@@ -466,6 +485,25 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
       fastify.log.warn({ err: err.message, sceneId: scene.id }, '[ai-image-edit] preview failed')
       if (/declined/i.test(err.message)) return reply.code(422).send({ statusMessage: 'The image model couldn’t make that edit — try describing it differently. This edit wasn’t counted.' })
       return sendAiError(reply, err) ?? reply.code(503).send({ reason: failureReason(err), statusMessage: 'Photo edit failed — try again shortly. This edit wasn’t counted.' })
+    }
+  })
+
+  // ── Photo edit: the edits currently applied to a scene (newest first) ─────
+  // Used by "Match the look from…": shows the owner what will be copied.
+  fastify.get('/scenes/:sceneId/ai/image-edits', {
+    preHandler: [fastify.authenticate],
+  }, async (req, reply) => {
+    const userId = (req.user as any).sub
+    const params = parseWithSchema(reply, sceneParamsSchema, (req as any).params)
+    if (!params) return
+    const scene = await ownedScene(params.sceneId, userId)
+    if (!scene) return reply.code(404).send({ statusMessage: 'Scene not found' })
+    if (!scene.original_raw_image_url) return reply.send({ edits: [] })
+    try {
+      return reply.send({ edits: await appliedEdits(fastify.s3, scene.space_id, scene.id, scene.raw_image_url) })
+    } catch (err: any) {
+      fastify.log.warn({ err: err.message, sceneId: scene.id }, '[ai-image-edit] list failed')
+      return reply.code(503).send({ statusMessage: 'Could not load this scene’s edits right now.' })
     }
   })
 
