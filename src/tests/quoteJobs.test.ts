@@ -665,3 +665,59 @@ test('documents: companies need a real PNG or JPG logo and keep one default', as
   const off = await t.call('PUT', `/admin/quote/companies/${made.json().company.id}`, ADMIN, { name: 'Partner Ltd', active: false })
   assert.equal(off.json().code, 'DEFAULT_NEEDED')
 })
+
+test('documents: quotes, invoices and receipts can be typed in without a job', async () => {
+  const t = await setup()
+  const company = (await t.call('GET', '/admin/quote/companies')).json().companies[0]
+  const cat = (await t.call('GET', '/admin/quote/document-catalogue', SALES)).json()
+  assert.ok(cat.items.length > 0, 'prices come from the rate table')
+  assert.ok(cat.items.every((i: any) => Number.isInteger(i.unitPrice)))
+
+  // Nothing about the client is required
+  const items = [{ description: 'Virtual tour, 3 bedroom house', quantity: 1, unitPrice: 25000 }, { description: 'Extra scenes', quantity: 4, unitPrice: 1500 }]
+  const quote = await t.call('POST', '/admin/quote/documents', SALES, { source: 'typed', kind: 'quote', companyId: company.id, items, validUntil: '2026-11-30' })
+  assert.equal(quote.statusCode, 200, quote.body)
+  assert.deepEqual([quote.json().document.number, quote.json().document.amount, quote.json().document.jobId], ['QUO-0001', 31000, null])
+
+  // VAT is added at the rate table's rate, worked out here, never typed
+  const rate = cat.vat?.rateBp
+  if (rate) {
+    const inv = await t.call('POST', '/admin/quote/documents', SALES, {
+      source: 'typed', kind: 'invoice', companyId: company.id, items, addVat: true, dueDate: '2026-11-15',
+      client: { name: 'Juma', organisation: 'Kings Agency', phone: '', email: 'juma@example.com' }, amount: 1,
+    })
+    assert.equal(inv.statusCode, 200, inv.body)
+    const d = inv.json().document
+    assert.equal(d.number, 'INV-0001')
+    assert.equal(d.vatAmount, Math.round(31000 * rate / 10_000))
+    assert.equal(d.amount, 31000 + d.vatAmount)
+    const pdf = await t.call('GET', `/admin/quote/documents/${d.id}/pdf`)
+    assert.equal(pdf.rawPayload.subarray(0, 5).toString(), '%PDF-')
+    const row = (await t.call('GET', '/admin/quote/documents?kind=invoice')).json().rows[0]
+    assert.equal(row.clientName, 'Kings Agency')
+    assert.equal(row.client, undefined, 'the list does not carry contact details')
+    // Forgetting the client blanks the stored details; only admins may
+    assert.equal((await t.call('POST', `/admin/quote/documents/${d.id}/forget-client`, SALES)).statusCode, 403)
+    assert.equal((await t.call('POST', `/admin/quote/documents/${d.id}/forget-client`, ADMIN)).statusCode, 200)
+    assert.equal(t.documents.dump().docs.find(x => x.id === d.id)!.client, null)
+  }
+
+  // Typed receipts: only staff who record payments, never in the future, and no job is touched
+  const receipt = { source: 'typed', kind: 'receipt', companyId: company.id, amount: 5000, paidFor: 'Drone add-on', paidOn: '2026-10-27', method: 'mpesa', reference: 'SKL2ABC123' }
+  assert.equal((await t.call('POST', '/admin/quote/documents', SALES, receipt)).statusCode, 403)
+  assert.equal((await t.call('POST', '/admin/quote/documents', ADMIN, { ...receipt, paidOn: '2026-12-01' })).json().code, 'FUTURE_PAYMENT')
+  const rct = await t.call('POST', '/admin/quote/documents', ADMIN, receipt)
+  assert.equal(rct.statusCode, 200, rct.body)
+  assert.equal(rct.json().document.number, 'RCT-0001')
+  assert.equal(t.store.dump().jobs.length, 0)
+
+  // Bad input is refused: no lines, a negative price, a date that has passed
+  assert.equal((await t.call('POST', '/admin/quote/documents', SALES, { source: 'typed', kind: 'quote', companyId: company.id, items: [] })).statusCode, 400)
+  assert.equal((await t.call('POST', '/admin/quote/documents', SALES, { source: 'typed', kind: 'quote', companyId: company.id, items: [{ description: 'x', quantity: 1, unitPrice: -5 }] })).statusCode, 400)
+  assert.equal((await t.call('POST', '/admin/quote/documents', SALES, { source: 'typed', kind: 'invoice', companyId: company.id, items, dueDate: '2026-01-01' })).json().code, 'PAST_DUE')
+  // Preview saves nothing
+  const before = t.documents.dump().docs.length
+  const prev = await t.call('POST', '/admin/quote/documents/preview', SALES, { source: 'typed', kind: 'quote', companyId: company.id, items })
+  assert.equal(prev.statusCode, 200, prev.body)
+  assert.equal(t.documents.dump().docs.length, before)
+})

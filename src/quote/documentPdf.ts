@@ -1,16 +1,24 @@
-// The PDF for an invoice or receipt. Anything the company or template left
-// empty is simply not printed: no blank lines, no "N/A".
+// The PDF for a quote, invoice or receipt. Anything the company, template or
+// client left empty is simply not printed: no blank lines, no "N/A".
 
 import PDFDocument from 'pdfkit'
 import { formatKes } from './desk.js'
 import { INTER_REGULAR, INTER_SEMIBOLD } from './pdfFonts.js'
-import type { Company, DocTemplate, DocumentKind, InvoicePart } from './documents.js'
+import type { Company, DocTemplate, DocumentKind } from './documents.js'
 
 const INK = '#141414'
 const DIM = '#5c5c5c'
 const RULE = '#dcdcdc'
 const M = 48
 const W = 595.28 - M * 2
+
+export interface DocLine {
+  description: string
+  sub?: string | null
+  quantity?: number | null           // shown as a column when any line has one
+  unitPrice?: number | null
+  amount: number
+}
 
 export interface DocumentView {
   kind: DocumentKind
@@ -19,23 +27,23 @@ export interface DocumentView {
   issuedOn: string                   // YYYY-MM-DD
   company: Company
   template: DocTemplate
-  client: { name: string | null; organisation: string | null; email: string | null; phone: string | null }
-  jobRef: string
-  description: string                // e.g. "Standard virtual tour, Homes and real estate"
-  part: InvoicePart | null
-  amount: number
+  /** null: no block at all; 'forgotten': the details were deleted */
+  client: { name: string | null; organisation: string | null; email: string | null; phone: string | null; address?: string | null } | 'forgotten' | null
   currency: 'KES' | 'USD'
-  jobPrice: number
-  paidSoFar: number
-  dueDate: string | null
+  lines: DocLine[]
+  /** Rows above the total, e.g. Subtotal and VAT */
+  summary: Array<{ label: string; amount: number }>
+  totalLabel: string                 // "Total", "Amount due", "Amount received"
+  total: number
+  /** Small grey lines under the total */
+  facts: string[]
+  /** One bold line, e.g. "Please pay by 17 December 2026" */
+  callout: string | null
   note: string | null
-  payment: { paidAt: string | null; channel: string | null; reference: string; kind: 'deposit' | 'balance' } | null
-  vatIncluded: boolean
+  showHowToPay: boolean
 }
 
-const PART_LABEL: Record<InvoicePart, string> = { deposit: 'Deposit', balance: 'Balance', full: 'Full amount' }
-const CHANNEL: Record<string, string> = { card: 'Card', mobile_money: 'M-Pesa', mpesa: 'M-Pesa', cash: 'Cash', bank: 'Bank transfer', bank_transfer: 'Bank transfer' }
-const longDate = (iso: string) =>
+export const longDate = (iso: string) =>
   new Date(`${iso.slice(0, 10)}T12:00:00Z`).toLocaleDateString('en-KE', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Africa/Nairobi' })
 const has = (s: string | null | undefined): s is string => !!s && !!s.trim()
 
@@ -50,6 +58,7 @@ export function renderDocumentPdf(v: DocumentView): Promise<Buffer> {
   doc.on('data', c => chunks.push(c))
   const done = new Promise<Buffer>((resolve, reject) => { doc.on('end', () => resolve(Buffer.concat(chunks))); doc.on('error', reject) })
   const rule = () => { doc.moveTo(M, doc.y).lineTo(M + W, doc.y).lineWidth(0.6).strokeColor(RULE).stroke() }
+  const room = (h: number) => { if (doc.y + h > doc.page.height - M - 24) { doc.addPage(); doc.y = M } }
 
   // ── Header: logo (or name) on the left, title and number on the right ──
   const c = v.company
@@ -81,12 +90,22 @@ export function renderDocumentPdf(v: DocumentView): Promise<Buffer> {
   const fromBottom = doc.y
 
   const x2 = M + W / 2 + 12
-  doc.font('b').fontSize(8.5).fillColor(DIM).text(v.kind === 'receipt' ? 'RECEIVED FROM' : 'BILL TO', x2, top)
-  doc.font('b').fontSize(10.5).fillColor(INK).text(v.client.organisation || v.client.name || 'Client details deleted', x2, doc.y + 2, { width: colW })
-  doc.font('r').fontSize(9.5).fillColor(DIM)
-  if (v.client.organisation && v.client.name) doc.text(`Attention: ${v.client.name}`, x2, doc.y, { width: colW })
-  for (const line of [v.client.phone, v.client.email]) if (has(line)) doc.text(line, x2, doc.y, { width: colW })
-  doc.y = Math.max(fromBottom, doc.y) + 18
+  const cl = v.client
+  const toLabel = v.kind === 'receipt' ? 'RECEIVED FROM' : v.kind === 'quote' ? 'PREPARED FOR' : 'BILL TO'
+  const anyClient = cl === 'forgotten' || (!!cl && [cl.name, cl.organisation, cl.phone, cl.email, cl.address].some(has))
+  if (anyClient) {
+    doc.font('b').fontSize(8.5).fillColor(DIM).text(toLabel, x2, top)
+    if (cl === 'forgotten') {
+      doc.font('r').fontSize(10.5).fillColor(DIM).text('Client details deleted', x2, doc.y + 2, { width: colW })
+    } else if (cl) {
+      const head = has(cl.organisation) ? cl.organisation : has(cl.name) ? cl.name : null
+      if (head) doc.font('b').fontSize(10.5).fillColor(INK).text(head, x2, doc.y + 2, { width: colW })
+      doc.font('r').fontSize(9.5).fillColor(DIM)
+      if (has(cl.organisation) && has(cl.name)) doc.text(`Attention: ${cl.name}`, x2, doc.y, { width: colW })
+      for (const line of [cl.address, cl.phone, cl.email]) if (has(line)) doc.text(line, x2, doc.y, { width: colW })
+    }
+  }
+  doc.y = Math.max(fromBottom, anyClient ? doc.y : top) + 18
   doc.x = M
 
   if (has(v.template.intro)) {
@@ -94,50 +113,67 @@ export function renderDocumentPdf(v: DocumentView): Promise<Buffer> {
     doc.moveDown(1)
   }
 
-  // ── The amount ──
+  // ── Lines ──
+  const withQty = v.lines.some(l => l.quantity != null)
+  const amtW = 100, unitW = 90, qtyW = 40
+  const descW = withQty ? W - amtW - unitW - qtyW - 12 : W - amtW - 12
+  const xQty = M + descW + 6, xUnit = xQty + qtyW, xAmt = M + W - amtW
+  if (withQty) {
+    doc.font('b').fontSize(8.5).fillColor(DIM)
+    const y = doc.y
+    doc.text('DESCRIPTION', M, y, { width: descW })
+    doc.text('QTY', xQty, y, { width: qtyW, align: 'right' })
+    doc.text('PRICE', xUnit, y, { width: unitW, align: 'right' })
+    doc.text('AMOUNT', xAmt, y, { width: amtW, align: 'right' })
+    doc.moveDown(0.4)
+  }
   rule()
   doc.moveDown(0.6)
-  const row = (label: string, value: string, bold = false, sub?: string) => {
+  for (const l of v.lines) {
+    room(30)
     const y = doc.y
-    doc.font(bold ? 'b' : 'r').fontSize(bold ? 11 : 10).fillColor(INK).text(label, M, y, { width: W - 140 })
-    const after = doc.y
-    if (has(sub)) doc.font('r').fontSize(8.5).fillColor(DIM).text(sub, M, doc.y, { width: W - 140 })
+    doc.font('r').fontSize(10).fillColor(INK).text(l.description, M, y, { width: descW })
+    if (has(l.sub)) doc.font('r').fontSize(8.5).fillColor(DIM).text(l.sub, M, doc.y, { width: descW })
     const end = doc.y
-    doc.font(bold ? 'b' : 'r').fontSize(bold ? 11 : 10).fillColor(INK).text(value, M, y, { width: W, align: 'right', ...num })
-    doc.y = Math.max(end, after) + 6
+    doc.font('r').fontSize(10).fillColor(INK)
+    if (withQty && l.quantity != null) doc.text(String(l.quantity), xQty, y, { width: qtyW, align: 'right', ...num })
+    if (withQty && l.unitPrice != null) doc.text(money(l.unitPrice), xUnit, y, { width: unitW, align: 'right', ...num })
+    doc.text(money(l.amount), xAmt, y, { width: amtW, align: 'right', ...num })
+    doc.y = end + 6
   }
-  const what = v.kind === 'receipt'
-    ? `${v.payment?.kind === 'balance' ? 'Balance' : 'Deposit'} for ${v.description}`
-    : `${v.part ? PART_LABEL[v.part] : 'Payment'} for ${v.description}`
-  row(what, money(v.amount), false, `Job ${v.jobRef}`)
   doc.moveDown(0.2)
   rule()
   doc.moveDown(0.6)
-  row(v.kind === 'receipt' ? 'Amount received' : 'Amount due', money(v.amount), true)
-  doc.font('r').fontSize(8.5).fillColor(DIM)
-  if (v.vatIncluded) doc.text('Amounts include VAT.', M, doc.y, { width: W })
-  if (v.kind === 'invoice') {
-    doc.text(`Total for the job ${money(v.jobPrice)}. Paid so far ${money(v.paidSoFar)}.`, M, doc.y, { width: W, ...num })
-    if (v.dueDate) doc.font('b').fontSize(10).fillColor(INK).text(`Please pay by ${longDate(v.dueDate)}`, M, doc.y + 6, { width: W })
-  } else if (v.payment) {
-    const how = [v.payment.paidAt ? `Paid ${longDate(v.payment.paidAt)}` : null, v.payment.channel ? (CHANNEL[v.payment.channel] ?? v.payment.channel) : null, `Reference ${v.payment.reference}`].filter(Boolean).join(' · ')
-    doc.text(how, M, doc.y, { width: W })
-    const left = v.jobPrice - v.paidSoFar
-    doc.text(left > 0 ? `Still to pay on this job: ${money(left)}.` : 'This job is fully paid.', M, doc.y, { width: W, ...num })
+
+  // ── Totals ──
+  room(60)
+  const sumRow = (label: string, value: string, bold: boolean) => {
+    const y = doc.y
+    doc.font(bold ? 'b' : 'r').fontSize(bold ? 11 : 10).fillColor(bold ? INK : DIM).text(label, M, y, { width: W - amtW - 12 })
+    doc.text(value, xAmt, y, { width: amtW, align: 'right', ...num })
+    doc.y = Math.max(doc.y, y + 14) + 3
   }
+  for (const s of v.summary) sumRow(s.label, money(s.amount), false)
+  sumRow(v.totalLabel, money(v.total), true)
+  doc.font('r').fontSize(8.5).fillColor(DIM)
+  for (const f of v.facts) if (has(f)) doc.text(f, M, doc.y, { width: W, ...num })
+  if (has(v.callout)) doc.font('b').fontSize(10).fillColor(INK).text(v.callout, M, doc.y + 6, { width: W })
   doc.moveDown(1.2)
 
   if (has(v.note)) {
+    room(40)
     doc.font('b').fontSize(10).fillColor(INK).text('Note', M, doc.y)
     doc.font('r').fontSize(10).fillColor(INK).text(v.note, M, doc.y, { width: W })
     doc.moveDown(1)
   }
-  if (v.kind === 'invoice' && has(c.paymentDetails)) {
+  if (v.showHowToPay && has(c.paymentDetails)) {
+    room(40)
     doc.font('b').fontSize(10).fillColor(INK).text('How to pay', M, doc.y)
     doc.font('r').fontSize(10).fillColor(INK).text(c.paymentDetails, M, doc.y, { width: W })
     doc.moveDown(1)
   }
   if (has(v.template.terms)) {
+    room(30)
     doc.font('r').fontSize(9).fillColor(DIM).text(v.template.terms, M, doc.y, { width: W })
     doc.moveDown(0.5)
   }

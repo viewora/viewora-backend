@@ -133,7 +133,7 @@ export default async function quoteAdminRoutes(fastify: FastifyInstance, opts: O
     ...opts.payments,
   })
   await fastify.register(quoteJobsRoutes, { desk, store: quoteStore, jobs, payments, followups })
-  await fastify.register(quoteDocumentRoutes, { desk, jobs, ...(opts.documents ? { documents: opts.documents } : {}), ...(opts.now ? { now: opts.now } : {}) })
+  await fastify.register(quoteDocumentRoutes, { desk, jobs, rates: () => quoteStore.publishedRateTable(), ...(opts.documents ? { documents: opts.documents } : {}), ...(opts.now ? { now: opts.now } : {}) })
   await fastify.register(quoteFollowupRoutes, { followups, now: opts.now ?? (() => new Date()) })
   const links = opts.links ?? linkStoreFor(quoteStore, fastify.supabase)
   await fastify.register(quoteReportRoutes, {

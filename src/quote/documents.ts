@@ -1,14 +1,18 @@
-// Invoices and receipts made in the admin from a capture job and its recorded
-// payments. Amounts always come from the job (which came from the accepted
-// quote) or from a recorded payment: staff never type money here.
-// Client details are read from the lead when a PDF is made, never copied in,
-// so deleting a person's details also clears them from their documents.
+// Documents made in the admin. Two sources:
+// - job: an invoice or receipt for a capture job. Amounts come from the job
+//   (from the accepted quote) or a recorded payment, and the client details
+//   are read from the lead when the PDF is made, so deleting a person's
+//   details clears them from these documents too.
+// - typed: a quote, invoice or receipt filled in by hand. The client details
+//   and lines are stored on the document; "forget client" blanks them. A typed
+//   receipt is paperwork only: it records no payment on any job.
 // These are not KRA eTIMS tax invoices: see invoicing.ts for that hook.
 
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { JobRecord, PaymentRecord } from './jobs.js'
 
-export type DocumentKind = 'invoice' | 'receipt'
+export type DocumentKind = 'quote' | 'invoice' | 'receipt'
+export type DocumentSource = 'job' | 'typed'
 export type InvoicePart = 'deposit' | 'balance' | 'full'
 
 export interface Company {
@@ -31,12 +35,32 @@ export type CompanyInput = Omit<Company, 'id' | 'updatedAt'>
 
 export interface DocTemplate { kind: DocumentKind; title: string; intro: string | null; terms: string | null; updatedAt: string | null }
 
-export interface DocumentRecord {
+export interface TypedClient { name: string | null; organisation: string | null; phone: string | null; email: string | null; address: string | null }
+export interface TypedLine { description: string; quantity: number; unitPrice: number }
+export const PAY_METHODS = ['mpesa', 'cash', 'bank', 'card', 'cheque', 'other'] as const
+export type PayMethod = typeof PAY_METHODS[number]
+
+/** Typed-document fields: null on job documents */
+export interface TypedFields {
+  client: TypedClient | null
+  items: TypedLine[] | null
+  subtotal: number | null
+  vatBp: number | null
+  vatAmount: number | null
+  validUntil: string | null
+  paidOn: string | null
+  payMethod: PayMethod | null
+  payReference: string | null
+  paidFor: string | null
+}
+
+export interface DocumentRecord extends TypedFields {
   id: string
   kind: DocumentKind
+  source: DocumentSource
   number: string
   companyId: string
-  jobId: string
+  jobId: string | null
   paymentId: string | null
   part: InvoicePart | null
   amount: number
@@ -48,10 +72,30 @@ export interface DocumentRecord {
   createdBy: string | null
   createdAt: string
   voidedAt: string | null
+  clientForgottenAt: string | null
+}
+
+export interface NewTypedDocument extends TypedFields {
+  kind: DocumentKind
+  companyId: string
+  amount: number
+  currency: 'KES' | 'USD'
+  dueDate: string | null
+  note: string | null
+  actorId: string
+}
+
+/** Line totals in whole currency units; VAT added on top when vatBp > 0 */
+export function typedTotals(items: TypedLine[], vatBp: number): { subtotal: number; vat: number; total: number } {
+  const subtotal = items.reduce((s, l) => s + l.quantity * l.unitPrice, 0)
+  const vat = Math.round(subtotal * vatBp / 10_000)
+  const total = subtotal + vat
+  if (!Number.isSafeInteger(total) || total > 2_000_000_000) throw new DocumentError('TOO_LARGE', 'The total is too large. Check the quantities and prices.', 422)
+  return { subtotal, vat, total }
 }
 
 export interface NewDocument {
-  kind: DocumentKind
+  kind: 'invoice' | 'receipt'
   companyId: string
   jobId: string
   paymentId: string | null
@@ -70,6 +114,8 @@ export interface DocumentStore {
   templates(): Promise<DocTemplate[]>
   saveTemplate(t: Omit<DocTemplate, 'updatedAt'>, actorId: string): Promise<DocTemplate>
   issue(d: NewDocument): Promise<DocumentRecord>
+  issueTyped(d: NewTypedDocument): Promise<DocumentRecord>
+  forgetClient(id: string): Promise<DocumentRecord>
   document(id: string): Promise<DocumentRecord | null>
   documents(f: { jobId?: string; kind?: DocumentKind; limit: number; offset: number }): Promise<{ total: number; rows: DocumentRecord[] }>
   receiptFor(paymentId: string): Promise<DocumentRecord | null>
@@ -119,14 +165,21 @@ const companyIn = (c: CompanyInput) => ({
   website: c.website, kra_pin: c.kraPin, payment_details: c.paymentDetails, footer: c.footer, is_default: c.isDefault, active: c.active,
 })
 const docOut = (r: any): DocumentRecord => ({
-  id: r.id, kind: r.kind, number: r.number, companyId: r.company_id, jobId: r.job_id, paymentId: r.payment_id ?? null,
+  id: r.id, kind: r.kind, source: r.source ?? 'job', number: r.number, companyId: r.company_id, jobId: r.job_id ?? null, paymentId: r.payment_id ?? null,
   part: r.part ?? null, amount: r.amount, currency: r.currency, dueDate: r.due_date ?? null, note: r.note ?? null,
   status: r.status, voidReason: r.void_reason ?? null, createdBy: r.created_by ?? null, createdAt: r.created_at, voidedAt: r.voided_at ?? null,
+  client: r.client ?? null, items: r.items ?? null, subtotal: r.subtotal ?? null, vatBp: r.vat_bp ?? null, vatAmount: r.vat_amount ?? null,
+  validUntil: r.valid_until ?? null, paidOn: r.paid_on ?? null, payMethod: r.pay_method ?? null, payReference: r.pay_reference ?? null,
+  paidFor: r.paid_for ?? null, clientForgottenAt: r.client_forgotten_at ?? null,
 })
 
 function fail(error: any, what: string): never {
   if (error?.code === '42P01' || error?.code === 'PGRST205' || error?.code === 'PGRST202') {
     throw new DocumentError('NOT_SET_UP', 'Documents need a database update first (migration-documents.sql).', 503)
+  }
+  // Typed documents before migration-documents-typed.sql: missing column or the old kind check
+  if (error?.code === '42703' || error?.code === 'PGRST204' || (error?.code === '23514' && /kind_check|job_needed/.test(error?.message ?? ''))) {
+    throw new DocumentError('NOT_SET_UP', 'Typed documents need a database update first (migration-documents-typed.sql).', 503)
   }
   if (error?.code === '23505') throw new DocumentError('DUPLICATE', 'This payment already has a receipt.')
   throw new Error(`${what}: ${error?.message ?? error}`)
@@ -179,6 +232,22 @@ export function supabaseDocumentStore(db: SupabaseClient): DocumentStore {
       if (error) fail(error, 'issue document')
       return docOut(Array.isArray(data) ? data[0] : data)
     },
+    async issueTyped(d) {
+      const { data, error } = await db.rpc('qe_issue_typed_document', {
+        p_kind: d.kind, p_company: d.companyId, p_client: d.client, p_items: d.items, p_subtotal: d.subtotal, p_vat_bp: d.vatBp,
+        p_vat_amount: d.vatAmount, p_amount: d.amount, p_currency: d.currency, p_due: d.dueDate, p_valid: d.validUntil,
+        p_paid_on: d.paidOn, p_method: d.payMethod, p_reference: d.payReference, p_paid_for: d.paidFor, p_note: d.note, p_actor: d.actorId,
+      })
+      if (error) fail(error, 'issue typed document')
+      return docOut(Array.isArray(data) ? data[0] : data)
+    },
+    async forgetClient(id) {
+      const { data, error } = await db.from('qe_documents').update({ client: null, client_forgotten_at: new Date().toISOString() })
+        .eq('id', id).eq('source', 'typed').select('*').maybeSingle()
+      if (error) fail(error, 'forget client')
+      if (!data) throw new DocumentError('NOT_TYPED', 'Only documents filled in by hand keep their own client details. For a job, delete the details on the lead.')
+      return docOut(data)
+    },
     async document(id) {
       const { data, error } = await db.from('qe_documents').select('*').eq('id', id).maybeSingle()
       if (error) fail(error, 'document')
@@ -209,12 +278,16 @@ export function supabaseDocumentStore(db: SupabaseClient): DocumentStore {
 
 // ── In memory (tests and the local dev server) ──────────────────────────────
 
+const PREFIX: Record<DocumentKind, string> = { quote: 'QUO', invoice: 'INV', receipt: 'RCT' }
+const NO_TYPED: TypedFields = { client: null, items: null, subtotal: null, vatBp: null, vatAmount: null, validUntil: null, paidOn: null, payMethod: null, payReference: null, paidFor: null }
+
 export function memoryDocumentStore(seed: { companies?: Company[] } = {}): DocumentStore & { dump(): { companies: Company[]; docs: DocumentRecord[] } } {
   const companies: Company[] = seed.companies ?? [{
     id: '0c0c0c0c-0000-4000-8000-000000000001', name: 'Viewora', logoData: null, logoMime: null, address: null, phone: null,
     email: null, website: null, kraPin: null, paymentDetails: null, footer: null, isDefault: true, active: true, updatedAt: new Date(0).toISOString(),
   }]
   const templates: DocTemplate[] = [
+    { kind: 'quote', title: 'Quote', intro: 'Here is our quote.', terms: 'Prices are valid until the date shown.', updatedAt: null },
     { kind: 'invoice', title: 'Invoice', intro: 'Here is what is due for your virtual tour.', terms: 'Quote the invoice number as the reference.', updatedAt: null },
     { kind: 'receipt', title: 'Receipt', intro: 'We have received your payment.', terms: null, updatedAt: null },
   ]
@@ -252,12 +325,29 @@ export function memoryDocumentStore(seed: { companies?: Company[] } = {}): Docum
       }
       const n = counters[d.kind] = (counters[d.kind] ?? 0) + 1
       const rec: DocumentRecord = {
-        id: uuid(), kind: d.kind, number: `${d.kind === 'invoice' ? 'INV' : 'RCT'}-${String(n).padStart(4, '0')}`,
+        id: uuid(), kind: d.kind, source: 'job', number: `${PREFIX[d.kind]}-${String(n).padStart(4, '0')}`,
         companyId: d.companyId, jobId: d.jobId, paymentId: d.paymentId, part: d.part, amount: d.amount, currency: d.currency,
         dueDate: d.dueDate, note: d.note, status: 'issued', voidReason: null, createdBy: d.actorId, createdAt: new Date().toISOString(), voidedAt: null,
+        ...NO_TYPED, clientForgottenAt: null,
       }
       docs.push(rec)
       return rec
+    },
+    async issueTyped(d) {
+      const n = counters[d.kind] = (counters[d.kind] ?? 0) + 1
+      const { actorId, ...rest } = d
+      const rec: DocumentRecord = {
+        ...rest, id: uuid(), source: 'typed', number: `${PREFIX[d.kind]}-${String(n).padStart(4, '0')}`, jobId: null, paymentId: null, part: null,
+        status: 'issued', voidReason: null, createdBy: actorId, createdAt: new Date().toISOString(), voidedAt: null, clientForgottenAt: null,
+      }
+      docs.push(rec)
+      return rec
+    },
+    async forgetClient(id) {
+      const d = docs.find(x => x.id === id && x.source === 'typed')
+      if (!d) throw new DocumentError('NOT_TYPED', 'Only documents filled in by hand keep their own client details. For a job, delete the details on the lead.')
+      Object.assign(d, { client: null, clientForgottenAt: new Date().toISOString() })
+      return d
     },
     async document(id) { return docs.find(d => d.id === id) ?? null },
     async documents(f) {
