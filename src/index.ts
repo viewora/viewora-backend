@@ -46,6 +46,7 @@ import cronRoutes from './routes/cron.js'
 import emailPreferencesRoutes from './routes/emailPreferences.js'
 import autolinkRoutes from './routes/autolink.js'
 import aiAssistantRoutes from './routes/aiAssistant.js'
+import retouchRoutes from './routes/retouch.js'
 import captureRoutes from './routes/capture.js'
 import quoteRoutes from './routes/quote.js'
 import quoteAdminRoutes from './routes/quoteAdmin.js'
@@ -426,6 +427,7 @@ fastify.register(cronRoutes)
 fastify.register(emailPreferencesRoutes)
 fastify.register(autolinkRoutes)
 fastify.register(aiAssistantRoutes)
+fastify.register(retouchRoutes)
 fastify.register(captureRoutes, { prefix: '/capture' })
 // Quote engine: off in production until QUOTE_ENGINE_ENABLED=1
 if (process.env.QUOTE_ENGINE_ENABLED === '1') {

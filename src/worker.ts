@@ -11,6 +11,8 @@ import { updateUploadStatus } from './utils/uploads.js'
 import { processTileScene } from './utils/tile-processor.js'
 import { queueRetileScenes } from './utils/retile.js'
 import { applyEdit, editPanoramaUrl } from './utils/aiImageEdit.js'
+import { applySession, readMeta, retouchPanoramaKey } from './utils/retouch.js'
+import { mediaDomain } from './utils/aiImageEdit.js'
 import { processSpinLook, queueSpinLookBackfill, r2HasCopies, SPIN_LOOK_JOB, type SpinLookJob } from './utils/spinLookJob.js'
 import {
   recordJobSuccess,
@@ -261,6 +263,42 @@ async function processUploadJob(job: any) {
       }).eq('id', sceneId)
     }
     await processTileScene(fastify.s3, fastify.supabase, { sceneId, rawImageUrl: newRaw, spaceId, variant: editId }, redis)
+    return
+  }
+
+  // Retouch saved by the owner: blend the erased crop into the full panorama
+  // with the alpha they previewed, point the scene at it (original kept for
+  // undo) and re-tile into a fresh folder. Idempotent on retry.
+  if (job.name === 'retouch-apply') {
+    const { sceneId, spaceId, sessionId, userId, variant } =
+      job.data as { sceneId: string; spaceId: string; sessionId: string; userId: string; variant: string }
+    const finalAttempt = job.attemptsMade + 1 >= (job.opts?.attempts ?? 1)
+    try {
+      const { data: scene } = await fastify.supabase
+        .from('scenes').select('raw_image_url, original_raw_image_url').eq('id', sceneId).single()
+      if (!scene) return   // scene deleted meanwhile
+      const meta = await readMeta(fastify.s3, spaceId, sceneId, sessionId)
+      if (!meta) throw new Error('retouch session missing')
+
+      const newRaw = `${mediaDomain()}/${retouchPanoramaKey(meta)}`
+      if (scene.raw_image_url !== newRaw) {
+        if (scene.raw_image_url !== meta.rawImageUrl) {
+          // The photo changed after the owner pressed Save: don't paste an edit onto a different image
+          await refundAiUsage(fastify, userId, 'image_edits').catch(() => {})
+          fastify.log.warn({ sceneId, sessionId }, '[retouch] photo changed before apply; dropped and refunded')
+          return
+        }
+        await applySession(fastify.s3, meta)
+        await fastify.supabase.from('scenes').update({
+          raw_image_url:          newRaw,
+          original_raw_image_url: scene.original_raw_image_url ?? scene.raw_image_url,
+        }).eq('id', sceneId)
+      }
+      await processTileScene(fastify.s3, fastify.supabase, { sceneId, rawImageUrl: newRaw, spaceId, variant }, redis)
+    } catch (err) {
+      if (finalAttempt) await refundAiUsage(fastify, userId, 'image_edits').catch(() => {})
+      throw err
+    }
     return
   }
 

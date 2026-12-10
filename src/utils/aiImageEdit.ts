@@ -61,7 +61,7 @@ export type EditReference = { jpeg: Buffer; instruction: string }
 /** At most this many earlier edits are sent as references (newest first). */
 export const MAX_REFERENCES = 3
 
-function mediaDomain(): string {
+export function mediaDomain(): string {
   return process.env.MEDIA_DOMAIN || `https://pub-${process.env.R2_ACCOUNT_ID}.r2.dev`
 }
 
@@ -74,7 +74,7 @@ export function editPanoramaUrl(spaceId: string, sceneId: string, editId: string
   return `${mediaDomain()}/${editPrefix(spaceId, sceneId, editId)}/panorama.jpg`
 }
 
-async function put(s3: S3Client, key: string, body: Buffer, contentType: string) {
+export async function put(s3: S3Client, key: string, body: Buffer, contentType: string) {
   await s3.send(new PutObjectCommand({
     Bucket:       process.env.R2_BUCKET_NAME!,
     Key:          key,
@@ -85,12 +85,12 @@ async function put(s3: S3Client, key: string, body: Buffer, contentType: string)
   return `${mediaDomain()}/${key}`
 }
 
-async function get(s3: S3Client, key: string): Promise<Buffer> {
+export async function get(s3: S3Client, key: string): Promise<Buffer> {
   const res = await s3.send(new GetObjectCommand({ Bucket: process.env.R2_BUCKET_NAME!, Key: key }))
   return Buffer.from(await res.Body!.transformToByteArray())
 }
 
-async function download(url: string): Promise<Buffer> {
+export async function download(url: string): Promise<Buffer> {
   const res = await fetch(url)
   if (!res.ok) throw new Error(`Panorama download failed (${res.status})`)
   return Buffer.from(await res.arrayBuffer())
@@ -501,7 +501,7 @@ export async function compositeParts(raw: Buffer, parts: NonNullable<EditMeta['p
 }
 
 /** Panorama pixels covered by a rectangle of a view (edges sampled; poles handled). */
-function rectFootprint(view: ViewSpec, r: EditMeta['mask'], fullW: number, fullH: number) {
+export function rectFootprint(view: ViewSpec, r: EditMeta['mask'], fullW: number, fullH: number) {
   const pts: SphericalPoint[] = []
   for (let t = 0; t <= 32; t++) {
     const u = r.x0 + (r.x1 - r.x0) * t / 32, v = r.y0 + (r.y1 - r.y0) * t / 32
