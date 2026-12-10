@@ -9,7 +9,7 @@ import { parseWithSchema } from '../utils/validation.js'
 import type { DeskStore } from '../quote/deskStore.js'
 import type { JobStore } from '../quote/jobStore.js'
 import type { JobRecord } from '../quote/jobs.js'
-import { allowed } from '../quote/staffAuth.js'
+import { allowed, PERMISSIONS } from '../quote/staffAuth.js'
 import { formatKes, nairobiDate } from '../quote/desk.js'
 import { industryLabel } from '../quote/industries.js'
 import { quoteStringsEn } from '../quote/strings/quote.en.js'
@@ -68,6 +68,14 @@ const listQuery = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50), offset: z.coerce.number().int().min(0).default(0),
 })
 const PART_LABEL: Record<InvoicePart, string> = { deposit: 'Deposit', balance: 'Balance', full: 'Full amount' }
+const presetBody = z.object({
+  kind: z.enum(['service', 'note']),
+  label: z.string().trim().min(1).max(600),
+  unitPrice: z.number().int().min(0).max(100_000_000).nullable().optional(),
+  active: z.boolean().optional(),
+}).refine(p => p.kind === 'note' || p.label.length <= 200, { message: 'A service name is at most 200 characters', path: ['label'] })
+// Grouped in the line dropdown; plan caps and minimums are not services
+const SERVICE_CATEGORIES: Record<string, string> = { base: 'Packages', addon: 'Extras', travel: 'Travel', hosting: 'Hosting' }
 const voidBody = z.object({ reason: z.string().trim().min(3).max(300) })
 
 /** "data:image/png;base64,..." to stored parts, checking it really is a PNG or JPEG */
@@ -398,15 +406,48 @@ export default async function quoteDocumentRoutes(fastify: FastifyInstance, opts
   fastify.get('/document-catalogue', async (request, reply) => {
     if (!allowed(request, reply, 'rates:read')) return
     const table = await (opts.rates?.() ?? Promise.resolve(null)).catch(() => null)
-    if (!table) return { vat: null, items: [] }
+    if (!table) return { vat: null, quoteValidityDays: null, items: [] }
     const price = (i: RateTable['items'][string]) => (i.use === 'high' ? i.high ?? i.low : i.low) ?? null
     const UNIT: Record<string, string> = { job: 'per job', scene: 'per scene', unit: 'each', floor: 'per floor', visit: 'per visit', scenes: 'per scene' }
     return {
       vat: table.settings.vat.rateBp ? { rateBp: table.settings.vat.rateBp, onByDefault: !!table.settings.vat.enabled } : null,
+      quoteValidityDays: table.settings.quoteValidityDays ?? null,
       items: Object.values(table.items)
-        .filter(i => !i.custom && i.unit !== 'bp' && price(i) !== null)
-        .map(i => ({ key: i.key, label: i.label, category: i.category, unitPrice: price(i)!, per: UNIT[i.unit] ?? null }))
-        .sort((a, b) => a.category.localeCompare(b.category) || a.label.localeCompare(b.label)),
+        .filter(i => !i.custom && i.unit !== 'bp' && price(i) !== null && SERVICE_CATEGORIES[i.category])
+        .map(i => ({ key: i.key, label: i.label, category: i.category, group: SERVICE_CATEGORIES[i.category], unitPrice: price(i)!, per: UNIT[i.unit] ?? null }))
+        .sort((a, b) => Object.keys(SERVICE_CATEGORIES).indexOf(a.category) - Object.keys(SERVICE_CATEGORIES).indexOf(b.category) || a.label.localeCompare(b.label)),
     }
+  })
+
+  // ── Saved services and notes for the dropdowns ──
+  fastify.get('/document-presets', async (request, reply) => {
+    if (!allowed(request, reply, 'jobs:read')) return
+    try { return { presets: await store.presets() } } catch (e) { return send(reply, e) }
+  })
+  // Anyone who makes documents may save a new service ("Save for next time");
+  // notes are client-facing wording, so only those who edit wording add them
+  fastify.post('/document-presets', async (request, reply) => {
+    const body = parseWithSchema(reply, presetBody, request.body)
+    if (!body) return
+    const staff = request.quoteStaff!
+    const mayAdd = body.kind === 'note'
+      ? allowed(request, reply, 'templates:write')
+      : (['quotes:write', 'jobs:write', 'payments:write'] as Permission[]).some(p => PERMISSIONS[p].includes(staff.role)) || allowed(request, reply, 'quotes:write')
+    if (!mayAdd) return
+    try {
+      const saved = await store.savePreset(null, { kind: body.kind, label: body.label, unitPrice: body.kind === 'service' ? body.unitPrice ?? null : null, active: true }, staff.id)
+      return { preset: saved }
+    } catch (e) { return send(reply, e) }
+  })
+  // Renaming, repricing and removing saved items: admins
+  fastify.put('/document-presets/:id', async (request, reply) => {
+    if (!allowed(request, reply, 'settings:write')) return
+    const params = parseWithSchema(reply, idParams, request.params)
+    const body = params && parseWithSchema(reply, presetBody, request.body)
+    if (!params || !body) return
+    try {
+      const saved = await store.savePreset(params.id, { kind: body.kind, label: body.label, unitPrice: body.kind === 'service' ? body.unitPrice ?? null : null, active: body.active ?? true }, request.quoteStaff!.id)
+      return { preset: saved }
+    } catch (e) { return send(reply, e) }
   })
 }

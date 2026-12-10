@@ -107,6 +107,9 @@ export interface NewDocument {
   actorId: string
 }
 
+/** A saved service or note for the document maker's dropdowns */
+export interface DocPreset { id: string; kind: 'service' | 'note'; label: string; unitPrice: number | null; active: boolean }
+
 export interface DocumentStore {
   companies(includeInactive?: boolean): Promise<Company[]>
   company(id: string): Promise<Company | null>
@@ -116,6 +119,8 @@ export interface DocumentStore {
   issue(d: NewDocument): Promise<DocumentRecord>
   issueTyped(d: NewTypedDocument): Promise<DocumentRecord>
   forgetClient(id: string): Promise<DocumentRecord>
+  presets(): Promise<DocPreset[]>
+  savePreset(id: string | null, p: Omit<DocPreset, 'id'>, actorId: string): Promise<DocPreset>
   document(id: string): Promise<DocumentRecord | null>
   documents(f: { jobId?: string; kind?: DocumentKind; limit: number; offset: number }): Promise<{ total: number; rows: DocumentRecord[] }>
   receiptFor(paymentId: string): Promise<DocumentRecord | null>
@@ -173,6 +178,8 @@ const docOut = (r: any): DocumentRecord => ({
   paidFor: r.paid_for ?? null, clientForgottenAt: r.client_forgotten_at ?? null,
 })
 
+const presetOut = (r: any): DocPreset => ({ id: r.id, kind: r.kind, label: r.label, unitPrice: r.unit_price ?? null, active: r.active !== false })
+
 function fail(error: any, what: string): never {
   if (error?.code === '42P01' || error?.code === 'PGRST205' || error?.code === 'PGRST202') {
     throw new DocumentError('NOT_SET_UP', 'Documents need a database update first (migration-documents.sql).', 503)
@@ -181,6 +188,7 @@ function fail(error: any, what: string): never {
   if (error?.code === '42703' || error?.code === 'PGRST204' || (error?.code === '23514' && /kind_check|job_needed/.test(error?.message ?? ''))) {
     throw new DocumentError('NOT_SET_UP', 'Typed documents need a database update first (migration-documents-typed.sql).', 503)
   }
+  if (error?.code === '23505' && what.includes('preset')) throw new DocumentError('DUPLICATE_PRESET', 'That is already on the list.')
   if (error?.code === '23505') throw new DocumentError('DUPLICATE', 'This payment already has a receipt.')
   throw new Error(`${what}: ${error?.message ?? error}`)
 }
@@ -248,6 +256,26 @@ export function supabaseDocumentStore(db: SupabaseClient): DocumentStore {
       if (!data) throw new DocumentError('NOT_TYPED', 'Only documents filled in by hand keep their own client details. For a job, delete the details on the lead.')
       return docOut(data)
     },
+    async presets() {
+      const { data, error } = await db.from('qe_document_presets').select('*').eq('active', true).order('kind').order('label')
+      if (error) {
+        if (error.code === '42P01' || error.code === 'PGRST205') return []   // not set up yet: empty lists
+        fail(error, 'presets')
+      }
+      return (data ?? []).map(presetOut)
+    },
+    async savePreset(id, p, actorId) {
+      const row = { kind: p.kind, label: p.label, unit_price: p.unitPrice, active: p.active, updated_at: new Date().toISOString() }
+      const { data, error } = id
+        ? await db.from('qe_document_presets').update(row).eq('id', id).select('*').maybeSingle()
+        : await db.from('qe_document_presets').insert({ ...row, created_by: actorId }).select('*').single()
+      if (error) {
+        if (error.code === '42P01' || error.code === 'PGRST205') throw new DocumentError('NOT_SET_UP', 'Saved services need a database update first (migration-document-presets.sql).', 503)
+        fail(error, 'save preset')
+      }
+      if (!data) throw new DocumentError('NOT_FOUND', 'No such saved item.', 404)
+      return presetOut(data)
+    },
     async document(id) {
       const { data, error } = await db.from('qe_documents').select('*').eq('id', id).maybeSingle()
       if (error) fail(error, 'document')
@@ -292,6 +320,7 @@ export function memoryDocumentStore(seed: { companies?: Company[] } = {}): Docum
     { kind: 'receipt', title: 'Receipt', intro: 'We have received your payment.', terms: null, updatedAt: null },
   ]
   const docs: DocumentRecord[] = []
+  const presets: DocPreset[] = []
   const counters: Record<string, number> = {}
   let ids = 0
   const uuid = () => `0d0d0d0d-0000-4000-8000-${String(++ids).padStart(12, '0')}`
@@ -342,6 +371,21 @@ export function memoryDocumentStore(seed: { companies?: Company[] } = {}): Docum
       }
       docs.push(rec)
       return rec
+    },
+    async presets() { return presets.filter(p => p.active) },
+    async savePreset(id, p) {
+      if (p.active && presets.some(x => x.active && x.id !== id && x.kind === p.kind && x.label.toLowerCase() === p.label.toLowerCase())) {
+        throw new DocumentError('DUPLICATE_PRESET', 'That is already on the list.')
+      }
+      if (id) {
+        const x = presets.find(y => y.id === id)
+        if (!x) throw new DocumentError('NOT_FOUND', 'No such saved item.', 404)
+        Object.assign(x, p)
+        return x
+      }
+      const x = { ...p, id: uuid() }
+      presets.push(x)
+      return x
     },
     async forgetClient(id) {
       const d = docs.find(x => x.id === id && x.source === 'typed')

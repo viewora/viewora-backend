@@ -721,3 +721,25 @@ test('documents: quotes, invoices and receipts can be typed in without a job', a
   assert.equal(prev.statusCode, 200, prev.body)
   assert.equal(t.documents.dump().docs.length, before)
 })
+
+test('documents: saved services and notes for the dropdowns', async () => {
+  const t = await setup()
+  const cat = (await t.call('GET', '/admin/quote/document-catalogue', SALES)).json()
+  assert.ok(cat.items.every((i: any) => ['Packages', 'Extras', 'Travel', 'Hosting'].includes(i.group)), 'only real services are listed')
+  assert.equal(cat.quoteValidityDays, 7)
+
+  // Sales can save a service for next time; the same name twice is refused
+  const svc = await t.call('POST', '/admin/quote/document-presets', SALES, { kind: 'service', label: 'Drone photos', unitPrice: 2500 })
+  assert.equal(svc.statusCode, 200, svc.body)
+  assert.equal((await t.call('POST', '/admin/quote/document-presets', SALES, { kind: 'service', label: 'drone photos' })).json().code, 'DUPLICATE_PRESET')
+  // Notes are client wording: admins only. Viewers cannot add anything
+  assert.equal((await t.call('POST', '/admin/quote/document-presets', SALES, { kind: 'note', label: '50% deposit books the day' })).statusCode, 403)
+  assert.equal((await t.call('POST', '/admin/quote/document-presets', VIEWER, { kind: 'service', label: 'Anything' })).statusCode, 403)
+  assert.equal((await t.call('POST', '/admin/quote/document-presets', ADMIN, { kind: 'note', label: '50% deposit books the day' })).statusCode, 200)
+  // Only admins rename or remove
+  const id = svc.json().preset.id
+  assert.equal((await t.call('PUT', `/admin/quote/document-presets/${id}`, SALES, { kind: 'service', label: 'Drone', active: false })).statusCode, 403)
+  assert.equal((await t.call('PUT', `/admin/quote/document-presets/${id}`, ADMIN, { kind: 'service', label: 'Drone photos', active: false })).statusCode, 200)
+  const list = (await t.call('GET', '/admin/quote/document-presets', SALES)).json().presets
+  assert.deepEqual(list.map((p: any) => p.kind), ['note'])
+})
