@@ -18,6 +18,7 @@ import { DEFAULT_BOOKING, bookingDays, csvCell, payBlocker, profit, slotOpen, tr
 import { fakePaystack, paystackFromEnv, signatureValid } from '../quote/paystack.js'
 import { issueInvoice } from '../quote/invoicing.js'
 import { recheckPayments, paymentDeps } from '../quote/payments.js'
+import { memoryDocumentStore } from '../quote/documents.js'
 
 process.env.ADMIN_SECRET = 'test-admin-secret'
 const ADMIN = '00000000-0000-4000-8000-000000000001'
@@ -114,6 +115,7 @@ async function setup(opts: { paymentsOn?: boolean; at?: string } = {}) {
   })
   const desk = memoryDeskStore(() => store.dump())
   const jobs = memoryJobStore(() => store.dump())
+  const documents = memoryDocumentStore()
   const paystack = fakePaystack()
   let clock = new Date(opts.at ?? '2026-10-28T09:00:00Z')    // Wednesday, 12:00 in Nairobi
   const events: Array<[string, string, Record<string, unknown>]> = []
@@ -129,7 +131,7 @@ async function setup(opts: { paymentsOn?: boolean; at?: string } = {}) {
   const fastify = Fastify()
   await fastify.register(quoteRoutes, { prefix: '/quote', store, desk, jobs, alerts, payments, webhookSecret: SECRET })
   await fastify.register(quoteAdminRoutes, {
-    prefix: '/admin/quote', store, desk, jobs, payments, adminStore: memoryAdminStore(() => store.dump()),
+    prefix: '/admin/quote', store, desk, jobs, payments, adminStore: memoryAdminStore(() => store.dump()), documents,
     messagesLive: false, publicUrl: 'https://app.example.com', now: () => clock,
     newToken: () => { const t = crypto.createHash('sha256').update(`tok${n++}`).digest('base64url').slice(0, 43); tokens.push(t); return t },
   })
@@ -151,7 +153,7 @@ async function setup(opts: { paymentsOn?: boolean; at?: string } = {}) {
     assert.equal(sent.statusCode, 200, sent.body)
     return { quote, token: tokens.at(-1)! }
   }
-  return { fastify, store, jobs, paystack, events, emails, call, pub, quoted, lastToken: () => tokens.at(-1)!, setClock: (iso: string) => { clock = new Date(iso) } }
+  return { fastify, store, jobs, documents, paystack, events, emails, call, pub, quoted, lastToken: () => tokens.at(-1)!, setClock: (iso: string) => { clock = new Date(iso) } }
 }
 
 test('pay: a test quote is accepted, paid and becomes a job', async () => {
@@ -590,4 +592,76 @@ test('organisations: staff can switch a client to LPO or bank transfer, and back
   assert.equal(t.store.dump().requests.find(r => r.id === quote.requestId)!.flags.filter(f => f === 'pay:lpo').length, 1)
   await t.call('PUT', url, SALES, { on: false })
   assert.equal((await t.pub('GET', `/quote/view/${token}`)).json().pay.blocker, null)
+})
+
+test('documents: invoices and receipts come from the job and its payments, numbered in order', async () => {
+  const t = await setup()
+  const { quote, token } = await t.quoted({ email: 'amina@example.com' })
+  const std = quote.options.find(o => o.tier === 'standard')!
+  const start = await t.pub('POST', `/quote/view/${token}/pay`, { tier: 'standard' })
+  t.paystack.complete(start.json().reference, { channel: 'mobile_money' })
+  await t.pub('POST', '/quote/payments/verify', { reference: start.json().reference })
+  const job = t.store.dump().jobs[0]
+  const company = (await t.call('GET', '/admin/quote/companies')).json().companies[0]
+  assert.equal(company.name, 'Viewora')
+
+  const options = (await t.call('GET', `/admin/quote/jobs/${job.id}/document-options`)).json()
+  assert.deepEqual(options.invoiceParts.map((p: any) => [p.part, p.available, p.amount]), [['deposit', false, null], ['balance', true, std.total - std.deposit], ['full', false, null]])
+  assert.equal(options.payments.length, 1)
+  assert.equal(options.payments[0].receipt, null)
+
+  // A deposit that is already paid cannot be invoiced again
+  const paidAgain = await t.call('POST', '/admin/quote/documents', SALES, { kind: 'invoice', jobId: job.id, companyId: company.id, part: 'deposit' })
+  assert.equal(paidAgain.json().code, 'DEPOSIT_PAID')
+  // Read-only staff can look but not issue
+  assert.equal((await t.call('POST', '/admin/quote/documents', VIEWER, { kind: 'invoice', jobId: job.id, companyId: company.id, part: 'balance' })).statusCode, 403)
+  // The due date cannot be in the past
+  assert.equal((await t.call('POST', '/admin/quote/documents', SALES, { kind: 'invoice', jobId: job.id, companyId: company.id, part: 'balance', dueDate: '2026-01-01' })).statusCode, 422)
+
+  // Preview: a PDF, nothing saved, no number used
+  const preview = await t.call('POST', '/admin/quote/documents/preview', SALES, { kind: 'invoice', jobId: job.id, companyId: company.id, part: 'balance' })
+  assert.equal(preview.statusCode, 200, preview.body)
+  assert.equal(preview.rawPayload.subarray(0, 5).toString(), '%PDF-')
+  assert.equal(t.documents.dump().docs.length, 0)
+
+  // The amount is the job's balance; staff cannot type one
+  const inv = await t.call('POST', '/admin/quote/documents', SALES, { kind: 'invoice', jobId: job.id, companyId: company.id, part: 'balance', dueDate: '2026-11-10', amount: 1 })
+  assert.equal(inv.statusCode, 200, inv.body)
+  assert.equal(inv.json().document.number, 'INV-0001')
+  assert.equal(inv.json().document.amount, std.total - std.deposit)
+
+  const payId = options.payments[0].id
+  const rct = await t.call('POST', '/admin/quote/documents', SALES, { kind: 'receipt', jobId: job.id, companyId: company.id, paymentId: payId })
+  assert.equal(rct.statusCode, 200, rct.body)
+  assert.deepEqual([rct.json().document.number, rct.json().document.amount], ['RCT-0001', std.deposit])
+  assert.equal((await t.call('POST', '/admin/quote/documents', SALES, { kind: 'receipt', jobId: job.id, companyId: company.id, paymentId: payId })).json().code, 'DUPLICATE')
+
+  const pdf = await t.call('GET', `/admin/quote/documents/${rct.json().document.id}/pdf`)
+  assert.equal(pdf.statusCode, 200)
+  assert.match(String(pdf.headers['content-disposition']), /RCT-0001\.pdf/)
+
+  const list = (await t.call('GET', '/admin/quote/documents')).json()
+  assert.equal(list.total, 2)
+  assert.equal(list.rows[0].jobRef, job.ref ?? list.rows[0].jobRef)
+
+  // Cancelling needs a reason and the payments permission
+  assert.equal((await t.call('POST', `/admin/quote/documents/${inv.json().document.id}/void`, SALES, { reason: 'Wrong date' })).statusCode, 403)
+  const voided = await t.call('POST', `/admin/quote/documents/${inv.json().document.id}/void`, ADMIN, { reason: 'Wrong date' })
+  assert.equal(voided.json().document.status, 'void')
+})
+
+test('documents: companies need a real PNG or JPG logo and keep one default', async () => {
+  const t = await setup()
+  const png = 'data:image/png;base64,' + Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]).toString('base64')
+  assert.equal((await t.call('POST', '/admin/quote/companies', SALES, { name: 'Partner Ltd' })).statusCode, 403)
+  const fake = await t.call('POST', '/admin/quote/companies', ADMIN, { name: 'Partner Ltd', logo: 'data:image/png;base64,' + Buffer.from('<svg/>').toString('base64') })
+  assert.equal(fake.json().code, 'BAD_LOGO')
+  const made = await t.call('POST', '/admin/quote/companies', ADMIN, { name: 'Partner Ltd', logo: png, phone: '', kraPin: 'P051234567X', isDefault: true })
+  assert.equal(made.statusCode, 200, made.body)
+  assert.equal(made.json().company.phone, null, 'an empty field is stored as nothing')
+  const all = (await t.call('GET', '/admin/quote/companies')).json().companies
+  assert.deepEqual(all.filter((c: any) => c.isDefault).map((c: any) => c.name), ['Partner Ltd'])
+  // The default cannot be switched off
+  const off = await t.call('PUT', `/admin/quote/companies/${made.json().company.id}`, ADMIN, { name: 'Partner Ltd', active: false })
+  assert.equal(off.json().code, 'DEFAULT_NEEDED')
 })

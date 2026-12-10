@@ -13,6 +13,8 @@ import { allowed, staffHook } from '../quote/staffAuth.js'
 import quoteDeskRoutes, { type DeskRouteOptions } from './quoteDesk.js'
 import quoteRatesRoutes from './quoteRates.js'
 import quoteJobsRoutes from './quoteJobs.js'
+import quoteDocumentRoutes from './quoteDocuments.js'
+import type { DocumentStore } from '../quote/documents.js'
 import { supabaseJobStore, type JobStore } from '../quote/jobStore.js'
 import { paymentDeps, type PaymentDeps } from '../quote/payments.js'
 import { followupStoreFor, type FollowupStore } from '../quote/followupStore.js'
@@ -49,6 +51,7 @@ export default async function quoteAdminRoutes(fastify: FastifyInstance, opts: O
   jobs?: JobStore; payments?: Partial<PaymentDeps>; followups?: FollowupStore; links?: LinkStore
   reports?: ReportStore; visitors?: VisitorsFn
   deliveries?: DeliveryStore; studioUserId?: string | null; privacy?: PrivacyStore
+  documents?: DocumentStore
 }) {
   const store = opts.adminStore ?? supabaseAdminStore(fastify.supabase)
   const quoteStore = opts.store ?? supabaseStore(fastify.supabase)
@@ -130,6 +133,7 @@ export default async function quoteAdminRoutes(fastify: FastifyInstance, opts: O
     ...opts.payments,
   })
   await fastify.register(quoteJobsRoutes, { desk, store: quoteStore, jobs, payments, followups })
+  await fastify.register(quoteDocumentRoutes, { desk, jobs, ...(opts.documents ? { documents: opts.documents } : {}), ...(opts.now ? { now: opts.now } : {}) })
   await fastify.register(quoteFollowupRoutes, { followups, now: opts.now ?? (() => new Date()) })
   const links = opts.links ?? linkStoreFor(quoteStore, fastify.supabase)
   await fastify.register(quoteReportRoutes, {
