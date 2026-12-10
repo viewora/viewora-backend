@@ -556,7 +556,7 @@ export default async function (fastify: FastifyInstance) {
 
   // Image uploads (logo, hotspot pictures) — a presigned PUT URL; the client PUTs
   // the file, then saves the returned publicUrl where it belongs.
-  async function presignSpaceImage(request: any, reply: any, folder: 'logo' | 'hotspot-images', types: readonly [string, ...string[]]) {
+  async function presignSpaceImage(request: any, reply: any, folder: 'logo' | 'hotspot-images' | 'hotspot-videos', types: readonly [string, ...string[]]) {
     const user = request.user as any
     const userId = user.sub
     const params = parseWithSchema(reply, idParamsSchema, request.params)
@@ -611,6 +611,10 @@ export default async function (fastify: FastifyInstance) {
   // A picture for an info hotspot's card (no SVG: it is shown full screen too).
   fastify.post('/:id/hotspot-image-url', { preHandler: fastify.authenticate }, (request, reply) =>
     presignSpaceImage(request, reply, 'hotspot-images', ['image/jpeg', 'image/png', 'image/webp']))
+
+  // A video file for a screen in a scene (the app limits it to 60 MB before upload).
+  fastify.post('/:id/hotspot-video-url', { preHandler: fastify.authenticate }, (request, reply) =>
+    presignSpaceImage(request, reply, 'hotspot-videos', ['video/mp4', 'video/webm', 'video/quicktime']))
 
   // UPDATE viewer settings (property_360_settings)
   fastify.patch('/:id/settings', { preHandler: fastify.authenticate }, async (request, reply) => {

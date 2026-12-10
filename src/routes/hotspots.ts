@@ -20,6 +20,30 @@ const linkUrl = z.string().max(2000).refine(u => {
 
 const sphericalPoint = z.object({ yaw: z.number(), pitch: z.number() })
 
+// ── Screens ── a picture, video or live map fitted to 4 corners in a scene.
+// Only these normalised addresses are accepted (the app normalises what the
+// owner pastes: shared/screens/sources.ts), so a screen can never frame an
+// arbitrary website. Pictures and video files are https links (uploads).
+const SCREEN_SRC: Record<string, RegExp> = {
+  youtube: /^https:\/\/www\.youtube\.com\/watch\?v=[\w-]{11}(&t=\d{1,5})?$/,
+  vimeo: /^https:\/\/player\.vimeo\.com\/video\/\d{5,12}(\?h=[0-9a-f]{6,20})?$/,
+  maps: /^(https:\/\/www\.google\.com\/maps\/embed\?pb=[\w!.%*\-:,+]{10,4000}|https:\/\/maps\.google\.com\/maps\?q=[^\s"'<>&]{1,400}(&z=\d{1,2})?(&t=k)?&output=embed)$/,
+  image: /^https:\/\/[^\s"'<>]{4,2000}$/,
+  video: /^https:\/\/[^\s"'<>]{4,2000}$/,
+}
+
+// Exported for tests (src/tests/hotspotContent.test.ts).
+export const ScreenSchema = z.object({
+  source: z.enum(['image', 'video', 'youtube', 'vimeo', 'maps']),
+  src: z.string().max(4100),
+  fit: z.enum(['cover', 'contain']).optional(),
+  frame: z.enum(['none', 'bezel', 'mat']).optional(),
+  play: z.enum(['tap', 'auto']).optional(),
+}).refine(s => SCREEN_SRC[s.source]!.test(s.src) && (s.source !== 'image' && s.source !== 'video' ? true : (() => { try { new URL(s.src); return true } catch { return false } })()), {
+  message: 'That link is not one a screen can show',
+  path: ['src'],
+})
+
 // Shared by create + update. Land listings reuse the `info` hotspot type and
 // put their shape in `content.kind`, so no DB constraint or RPC change is
 // needed — get_tour_data() already passes `content` through untouched.
@@ -58,7 +82,10 @@ export const HotspotContentSchema = z.object({
   // zone = estate/phase outline; road may carry a 2+ point path drawn as a ground arrow.
   // ── Highlights ── object / area: an outlined thing in the scene that opens
   // as a spotlight (tag, panel, Ask about this, Focus). Same `points`.
-  kind: z.enum(['plot', 'beacon', 'road', 'zone', 'object', 'area']).optional(),
+  // screen: a picture, video or map on 4 traced corners (`corners`, `screen`).
+  kind: z.enum(['plot', 'beacon', 'road', 'zone', 'object', 'area', 'screen']).optional(),
+  /** kind 'screen' only: what it shows. Left out until the owner chooses (not shown to visitors). */
+  screen: ScreenSchema.optional(),
   points: z.array(sphericalPoint).min(2).max(64).optional(),
   arrow_width: z.number().min(0.1).max(5).optional(),
   plot_status: z.enum(['available', 'reserved', 'sold']).optional(),
@@ -82,6 +109,12 @@ export const HotspotContentSchema = z.object({
 }).refine(c => (c.kind !== 'plot' && c.kind !== 'zone' && c.kind !== 'object' && c.kind !== 'area') || (c.points?.length ?? 0) >= 3, {
   message: 'A plot, estate outline or highlight needs at least 3 points',
   path: ['points'],
+}).refine(c => c.kind !== 'screen' || c.corners?.length === 4, {
+  message: 'A screen needs its 4 corners',
+  path: ['corners'],
+}).refine(c => !c.screen || c.kind === 'screen', {
+  message: 'Only a screen has screen settings',
+  path: ['screen'],
 })
 
 const HotspotTypeSchema = z.enum(['info', 'scene_link', 'url', 'video', 'youtube'])

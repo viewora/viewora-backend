@@ -84,3 +84,46 @@ test('background editor tools can provide a safe request-only idempotency key', 
   assert.equal(CreateHotspotBodySchema.safeParse({ ...base, idempotency_key: 'short' }).success, false)
   assert.equal(CreateHotspotBodySchema.safeParse({ ...base, idempotency_key: 'bad key with spaces' }).success, false)
 })
+
+// ── Screens ──
+const quad = [{ yaw: 0, pitch: 0.2 }, { yaw: 0.4, pitch: 0.2 }, { yaw: 0.4, pitch: -0.1 }, { yaw: 0, pitch: -0.1 }]
+
+test('a screen keeps its corners and a normalised source', () => {
+  for (const screen of [
+    { source: 'youtube', src: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=90', play: 'auto' },
+    { source: 'vimeo', src: 'https://player.vimeo.com/video/76979871?h=abc123def0' },
+    { source: 'maps', src: 'https://maps.google.com/maps?q=-1.2610,36.8027%20(Sarit%20Centre)&z=17&t=k&output=embed' },
+    { source: 'maps', src: 'https://www.google.com/maps/embed?pb=!1m18!1m12!1m3!1d3988.8!2d36.80!3d-1.26' },
+    { source: 'image', src: 'https://media.viewora.software/spaces/x/hotspot-images/1-a.jpg', fit: 'contain', frame: 'mat' },
+    { source: 'video', src: 'https://media.viewora.software/spaces/x/hotspot-videos/1-a.mp4', frame: 'bezel' },
+  ]) {
+    const r = HotspotContentSchema.safeParse({ kind: 'screen', corners: quad, screen })
+    assert.ok(r.success, JSON.stringify(screen))
+    assert.deepEqual(r.data.screen, screen)
+  }
+})
+
+test('a screen may be saved before its content is chosen, but needs 4 corners', () => {
+  assert.ok(HotspotContentSchema.safeParse({ kind: 'screen', corners: quad }).success)
+  assert.equal(HotspotContentSchema.safeParse({ kind: 'screen' }).success, false)
+  assert.equal(HotspotContentSchema.safeParse({ kind: 'screen', corners: quad.slice(0, 3) }).success, false)
+})
+
+test('a screen never frames an arbitrary site', () => {
+  const bad = [
+    { source: 'maps', src: 'https://evil.example/maps/embed?pb=!1m18' },
+    { source: 'maps', src: 'https://maps.google.com/maps?q=x&output=embed&next=https://evil.example' },
+    { source: 'youtube', src: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=x' },
+    { source: 'youtube', src: 'https://youtu.be/dQw4w9WgXcQ' },
+    { source: 'vimeo', src: 'https://vimeo.com/76979871' },
+    { source: 'image', src: 'http://media.viewora.software/a.jpg' },
+    { source: 'image', src: 'javascript:alert(1)' },
+    { source: 'iframe', src: 'https://example.com' },
+  ]
+  for (const screen of bad) assert.equal(HotspotContentSchema.safeParse({ kind: 'screen', corners: quad, screen }).success, false, JSON.stringify(screen))
+  assert.equal(HotspotContentSchema.safeParse({ kind: 'screen', corners: quad, screen: { source: 'image', src: 'https://a.b/c.jpg', frame: 'neon' } }).success, false)
+})
+
+test('screen settings only go on a screen', () => {
+  assert.equal(HotspotContentSchema.safeParse({ kind: 'object', points: tri, screen: { source: 'image', src: 'https://a.b/c.jpg' } }).success, false)
+})
