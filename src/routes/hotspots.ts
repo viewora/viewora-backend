@@ -64,7 +64,9 @@ export const HotspotContentSchema = z.object({
   button_label: z.string().max(40).optional(),
   // scene_link drawn as a "See interior" badge on an object (a car in a
   // showroom) instead of a floor chevron; the viewer offers a way back out.
-  link_style: z.enum(['interior']).optional(),
+  // 'door': drawn as the door itself (content.points outline), walked through;
+  // content.view is where the visitor arrives facing in the next room.
+  link_style: z.enum(['interior', 'door']).optional(),
   // scene_link colour: a named swatch (the app maps it to its fill + ink),
   // so a hotspot can't carry arbitrary CSS into the viewer.
   nav_color: z.enum(['red', 'white', 'charcoal', 'blue', 'green', 'amber']).optional(),
@@ -108,6 +110,9 @@ export const HotspotContentSchema = z.object({
   hidden: z.boolean().optional(),
 }).refine(c => (c.kind !== 'plot' && c.kind !== 'zone' && c.kind !== 'object' && c.kind !== 'area') || (c.points?.length ?? 0) >= 3, {
   message: 'A plot, estate outline or highlight needs at least 3 points',
+  path: ['points'],
+}).refine(c => c.link_style !== 'door' || (c.points?.length ?? 0) >= 3, {
+  message: 'A door needs its outline (at least 3 points)',
   path: ['points'],
 }).refine(c => c.kind !== 'screen' || c.corners?.length === 4, {
   message: 'A screen needs its 4 corners',

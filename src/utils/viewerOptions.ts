@@ -14,6 +14,9 @@ export const sceneLimitSchema = z.object({
 export const viewerOptionsSchema = z.object({
   // The scene dock when a visitor opens the tour. Absent = open (the old behaviour).
   dock: z.enum(['open', 'closed']).optional(),
+  // Opening animation: 'planet' starts the first room as a little planet and
+  // eases into its start view (PSV utils.Animation). Absent = no camera move on load.
+  intro: z.enum(['planet']).optional(),
   // The scene the tour opens on. Absent (or a scene since deleted) = the first in the list.
   start_scene_id: z.string().uuid().nullable().optional(),
   // Scenes kept for guided visits only (a process, people at work): the visit

@@ -127,3 +127,13 @@ test('a screen never frames an arbitrary site', () => {
 test('screen settings only go on a screen', () => {
   assert.equal(HotspotContentSchema.safeParse({ kind: 'object', points: tri, screen: { source: 'image', src: 'https://a.b/c.jpg' } }).success, false)
 })
+
+test('a door link keeps its outline and arrival view, and needs the outline', () => {
+  const r = HotspotContentSchema.safeParse({ link_style: 'door', points: tri, view: { yaw: 1.2, pitch: 0, zoom: 40 } })
+  assert.ok(r.success)
+  assert.equal(r.data.link_style, 'door')
+  assert.equal(r.data.view?.yaw, 1.2)
+  assert.equal(HotspotContentSchema.safeParse({ link_style: 'door' }).success, false)
+  assert.equal(HotspotContentSchema.safeParse({ link_style: 'portal', points: tri }).success, false)
+  assert.ok(HotspotContentSchema.safeParse({ link_style: 'interior' }).success)
+})

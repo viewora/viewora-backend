@@ -15,6 +15,12 @@ test('only known dock values pass', () => {
   assert.equal(viewerOptionsSchema.safeParse({ dock: 'open', script: 'x' }).success, false)
 })
 
+test('the opening animation is off unless set to a known style', () => {
+  assert.equal(viewerOptionsSchema.safeParse({ intro: 'planet' }).success, true)
+  assert.equal(viewerOptionsSchema.safeParse({}).success, true)
+  assert.equal(viewerOptionsSchema.safeParse({ intro: 'spin' }).success, false)
+})
+
 test('the start scene must be a scene id', () => {
   assert.equal(viewerOptionsSchema.safeParse({ start_scene_id: '22222222-2222-4222-8222-222222222222' }).success, true)
   assert.equal(viewerOptionsSchema.safeParse({ start_scene_id: null }).success, true)
