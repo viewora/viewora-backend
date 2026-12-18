@@ -25,6 +25,7 @@ import {
   releasePanoramaQuality,
   writePanoramaQualityStatus,
 } from './panoramaQualityJob.js'
+import { buildPanoAssets, CACHE_IMMUTABLE, panoAssetsEnabled, panoBaseFormat, type PanoAssets } from './panoAssets.js'
 
 const MEDIUM_MAX_WIDTH = 4096
 const MEDIUM_MAX_HEIGHT = 2048
@@ -445,6 +446,42 @@ export async function processTileScene(
       }
     }
 
+    // 5d. Single-image versions for the low-draw viewer (panoAssets.ts), from the
+    // same finished medium pixels. Optional: off unless PANO_ASSETS=1 (after the
+    // pano_assets migration), and a failure here never fails the scene.
+    let panoAssets: PanoAssets | null = null
+    if (panoAssetsEnabled()) {
+      try {
+        const finished = qualityLook
+          ? await (await seamSafeSharpenedTile(mediumPath, mW, mH, { left: 0, top: 0, width: mW, height: mH }, QUALITY_MEDIUM_SHARPEN))
+              .png({ compressionLevel: 1 }).toBuffer()
+          : await fs.readFile(mediumPath)
+        panoAssets = await buildPanoAssets({
+          finished,
+          folder: sceneKey,
+          cdnBase,
+          tiles: tileBase,
+          format: panoBaseFormat(),
+          put: async (key, body, contentType) => {
+            let lastErr: unknown
+            for (let attempt = 0; attempt < 3; attempt++) {
+              try {
+                await s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: contentType, CacheControl: CACHE_IMMUTABLE }))
+                return
+              } catch (err) {
+                lastErr = err
+                if (attempt < 2) await new Promise(r => setTimeout(r, 500 * 2 ** attempt))
+              }
+            }
+            throw lastErr
+          },
+        })
+        console.log(`[TILE] Single-image versions ready for scene ${sceneId}: preview ${panoAssets.preview.bytes} B, base ${panoAssets.base.bytes} B`)
+      } catch (panoErr: any) {
+        console.warn(`[TILE] Single-image versions skipped for scene ${sceneId}: ${panoErr.message}`)
+      }
+    }
+
     // 6. Update BOTH tables to unlock publishing
     const [sceneWrite, mediaWrite] = await Promise.all([
       // Update the scene itself
@@ -463,6 +500,8 @@ export async function processTileScene(
         tile_medium_rows:               mRows,
         // A re-tiled scene must not keep KTX2 tiles of the previous image
         ...(ktx2TileBase ? { tile_medium_ktx2_manifest_url: ktx2TileBase } : variant ? { tile_medium_ktx2_manifest_url: null } : {}),
+        // Only written when made; older ones name the old tile folder, so viewers ignore them.
+        ...(panoAssets ? { pano_assets: panoAssets } : {}),
         tiles_ready:                    true,
         status:                         'ready'
       }).eq('id', sceneId),
