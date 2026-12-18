@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import sharp from 'sharp'
 import {
-  buildPanoAssets, encodePreview, panoAssetsEnabled, panoAssetsUsable, panoBaseFormat,
+  buildPanoAssets, encodePreview, mergePanoAssets, panoAssetsEnabled, panoAssetsUsable, panoBaseFormat,
   CACHE_IMMUTABLE, PREVIEW_MAX_BYTES, type PanoAssets,
 } from '../utils/panoAssets.js'
 import { backfillScene, folderOf, mediumGrid, stitchMedium } from '../utils/panoBackfill.js'
@@ -215,4 +215,35 @@ test('self-host export downloads the single-image files with the tour', () => {
   assert.equal(out.scenes[0].pano_assets.base.url, `media/${folder}/pano-v1/base-4096.bbbbbbbbbbbb.webp`)
   // The `tiles` revision tag is a folder, rewritten like tile_manifest_url, not downloaded.
   assert.equal(out.scenes[0].pano_assets.tiles, out.scenes[0].tile_manifest_url)
+})
+
+test('public tour: scenes get `pano` only when usable and naming the tiles in the payload', async () => {
+  const good = { v: 1, tiles: `${CDN}/a/tiles`,
+    preview: { url: `${CDN}/a/p.jpg`, width: 1024, height: 512, bytes: 30000, format: 'jpeg', secret: 'x' },
+    base: { url: `${CDN}/a/b.webp`, width: 4096, height: 2048, bytes: 400000, format: 'webp' } }
+  const rows = [
+    { id: 'a', tile_manifest_url: `${CDN}/a/tiles`, pano_assets: good },
+    { id: 'b', tile_manifest_url: `${CDN}/b/v/edit/tiles`, pano_assets: { ...good, tiles: `${CDN}/b/tiles` } },
+    { id: 'c', tile_manifest_url: `${CDN}/c/tiles`, pano_assets: null },
+    { id: 'd', tile_manifest_url: `${CDN}/d/v/new/tiles`, pano_assets: { ...good, tiles: `${CDN}/d/v/new/tiles` } },
+  ]
+  const supabase = { from: () => ({ select: () => ({ eq: async () => ({ data: rows, error: null }) }) }) }
+  const scenes: any[] = [
+    { id: 'a', tile_manifest_url: `${CDN}/a/tiles` },
+    { id: 'b', tile_manifest_url: `${CDN}/b/v/edit/tiles` },
+    { id: 'c', tile_manifest_url: `${CDN}/c/tiles` },
+    { id: 'd', tile_manifest_url: `${CDN}/d/tiles` }, // cached payload still names the old tiles
+  ]
+  await mergePanoAssets(supabase, 'space', scenes)
+  assert.equal(scenes[0].pano.base.url, `${CDN}/a/b.webp`)
+  assert.equal(scenes[0].pano.preview.secret, undefined, 'only public fields')
+  assert.equal(scenes[1].pano, undefined, 'built for older tiles')
+  assert.equal(scenes[2].pano, undefined)
+  assert.equal(scenes[3].pano, undefined, 'payload and assets disagree on the tiles')
+
+  // Before the migration: the column is missing, the tour is served unchanged.
+  const missing = { from: () => ({ select: () => ({ eq: async () => ({ data: null, error: { code: '42703' } }) }) }) }
+  const s2: any[] = [{ id: 'a', tile_manifest_url: `${CDN}/a/tiles` }]
+  await mergePanoAssets(missing, 'space', s2)
+  assert.equal(s2[0].pano, undefined)
 })

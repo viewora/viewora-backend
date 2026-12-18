@@ -1,3 +1,4 @@
+import { mergePanoAssets } from '../utils/panoAssets.js'
 import { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { searchTerm } from '../utils/searchTerm.js'
@@ -151,6 +152,7 @@ export default async function publicRoutes(fastify: FastifyInstance) {
 
     const aerial_maps = await publicAerialMaps(fastify, params.id)
     await mergeSceneGroups(fastify, params.id, formattedData.scenes)
+    await mergePanoAssets(fastify.supabase, params.id, formattedData.scenes)
     attachNadirCover(formattedSpace, await readNadirCover(fastify, params.id))
     const floor_plans = await publicFloorPlans(fastify, params.id)
     if (floor_plans.length) await mergeScenePlanPins(fastify, params.id, formattedData.scenes)
@@ -518,6 +520,8 @@ export default async function publicRoutes(fastify: FastifyInstance) {
         mergeSpotlightUrls(fastify, spaceId, data.scenes),
         // Viewer options (dock open or folded on arrival) — same, skipped before migration-viewer-options.sql.
         readViewerOptions(fastify, spaceId),
+        // Single-image versions (panoAssets.ts) — merged onto the scenes; skipped before migration-add-pano-assets.sql.
+        mergePanoAssets(fastify.supabase, spaceId, data.scenes),
       ])
       attachNadirCover(data.space, nadirCover)
       attachViewerOptions(data.space, viewerOptions)

@@ -152,3 +152,31 @@ export function panoAssetsUsable(scene: { tile_manifest_url?: string | null; pan
     && Number.isInteger(x.width) && Number.isInteger(x.height) && x.width > 0 && x.height > 0
   return ok(a.preview) && ok(a.base)
 }
+
+/** What the public tour sends for a scene: only when usable, only public fields. */
+export function publicPanoAssets(scene: { tile_manifest_url?: string | null; pano_assets?: unknown }) {
+  if (!panoAssetsUsable(scene)) return null
+  const a = scene.pano_assets as PanoAssets
+  const pick = (x: PanoAsset) => ({ url: x.url, width: x.width, height: x.height, bytes: x.bytes, format: x.format })
+  return { v: a.v, tiles: a.tiles, preview: pick(a.preview), base: pick(a.base) }
+}
+
+/**
+ * Adds `pano` to each scene of a public tour (fresh, not part of the cached RPC
+ * blob). Skipped quietly before migration-add-pano-assets.sql has run.
+ */
+export async function mergePanoAssets(
+  supabase: { from: (t: string) => any },
+  spaceId: string,
+  scenes: any[] | null | undefined,
+): Promise<void> {
+  if (!Array.isArray(scenes) || !scenes.length) return
+  const { data, error } = await supabase.from('scenes').select('id, tile_manifest_url, pano_assets').eq('space_id', spaceId)
+  if (error || !Array.isArray(data)) return
+  const byId = new Map(data.map((r: any) => [r.id, publicPanoAssets(r)]))
+  for (const s of scenes) {
+    const pano = byId.get(s.id)
+    // Only for the tiles this payload actually names (the RPC blob may be cached).
+    if (pano && pano.tiles === s.tile_manifest_url) s.pano = pano
+  }
+}
