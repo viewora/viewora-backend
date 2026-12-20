@@ -29,6 +29,7 @@ import maintenanceRoutes from './routes/maintenance.js'
 import adminRoutes from './routes/admin.js'
 import adminScenesRoutes from './routes/adminScenes.js'
 import adminStaffRoutes from './routes/adminStaff.js'
+import financeAdminRoutes from './routes/financeAdmin.js'
 import scenesRoutes from './routes/scenes.js'
 import sceneReplaceRoutes from './routes/sceneReplace.js'
 import hotspotsRoutes from './routes/hotspots.js'
@@ -450,6 +451,14 @@ if (process.env.PARTNER_API_ENABLED === '1') {
     fastify.register(partnerAdminRoutes, { prefix: '/admin/partners' })
     fastify.register(partnerPublicRoutes)
   }
+}
+// Finance (ledger, expenses, receivables): off until FINANCE_ENABLED=1.
+// Needs migration-finance-001.sql and 002.sql. Receipts need FINANCE_FILES_BUCKET (a private R2 bucket).
+if (process.env.FINANCE_ENABLED === '1') {
+  fastify.register(financeAdminRoutes, {
+    prefix: '/admin/finance',
+    syncEveryMinutes: Number(process.env.FINANCE_SYNC_MINUTES ?? 15) || 0,
+  })
 }
 // Self-hosted tour exports and licenses: off until SELF_HOST_ENABLED=1. Signing needs
 // SELF_HOST_SIGNING_KEY (npm run selfhost:keygen); without it routes answer 503.

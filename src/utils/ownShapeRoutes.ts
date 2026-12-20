@@ -4,11 +4,13 @@
 //  - partner API (/v1): a documented, versioned contract for outside developers
 //  - /embed-policy: read by the app's embed page as { frame_ancestors }
 //  - /self-host/sync: the client's sync script, a documented contract like /v1
+//  - /admin/finance: the finance pages read { code, statusMessage, fields } as is, and CSV exports
 export function keepsOwnShape(url: string): boolean {
   return /^\/(admin\/)?quote(\/|\?|$)/.test(url)
     || /^\/v1(\/|\?|$)/.test(url)
     || /^\/embed-policy(\/|\?|$)/.test(url)
     || /^\/self-host\/sync(\/|\?|$)/.test(url)
+    || /^\/admin\/finance(\/|\?|$)/.test(url)
 }
 
 /** Undoes the global envelope on a response body from fastify.inject. */

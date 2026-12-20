@@ -6,6 +6,7 @@ import {
   forgetStaff, permissionsOf, ROLE_LABELS, staffGuard, staffRoleSchema, STAFF_ROLES,
 } from '../utils/staffRoles.js'
 import { PERMISSIONS as QUOTE_PERMISSIONS, type Permission as QuotePermission } from '../quote/staffAuth.js'
+import { financePermissionsOf } from '../finance/permissions.js'
 
 // Who is signed in and what they may do, and the Team page: who has which role.
 // People get into the admin by profiles.is_admin; this only decides what they may do there.
@@ -48,7 +49,7 @@ export default async function adminStaffRoutes(fastify: FastifyInstance) {
         role_label: ROLE_LABELS[me.role].label,
         legacy: me.legacy,
         display_name: me.displayName,
-        permissions: [...permissionsOf(me), ...quote],
+        permissions: [...permissionsOf(me), ...quote, ...(me.inactive ? [] : financePermissionsOf(me.role))],
       },
     })
   })
