@@ -149,6 +149,11 @@ export default async function sceneReplaceRoutes(
       fastify.log.error(error)
       return reply.code(500).send({ statusMessage: 'Failed to replace the photo' })
     }
+    // The scene no longer shows the photo it was made from: a re-upload of
+    // that photo must not be skipped as already here. Best effort (the
+    // column only exists once migration-scene-source-hash.sql has run).
+    await fastify.supabase.from('scenes').update({ source_hash: null }).eq('id', scene.id)
+      .then(({ error: e }: any) => { if (e && !/42703|PGRST204|source_hash/i.test(`${e.code} ${e.message}`)) fastify.log.warn({ err: e.message }, 'replace-image: fingerprint not cleared') }, () => {})
     // A new photo counts toward storage (freed when the scene is deleted).
     if (newUpload && size > 0) {
       await fastify.supabase.rpc('increment_storage_usage', { u_id: userId, bytes: size })

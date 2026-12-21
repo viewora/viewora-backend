@@ -83,8 +83,9 @@ test('replace: points the scene at the new photo and re-tiles it; hotspots untou
   const res = await app.inject({ method: 'POST', url: `/scenes/${SCENE}/replace-image`, headers: auth, payload: { key } })
   assert.equal(res.statusCode, 202, res.body)
   assert.equal(res.json().variant, 'replace-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
-  assert.deepEqual(writes.map(w => w.table), ['scenes', 'rpc:increment_storage_usage'])   // hotspots untouched
-  assert.equal(writes[1].row.bytes, 12_345)                    // the new photo counts toward storage
+  assert.deepEqual(writes.map(w => w.table), ['scenes', 'scenes', 'rpc:increment_storage_usage'])   // hotspots untouched
+  assert.equal(writes[1].row.source_hash, null)                // its old photo's fingerprint no longer applies
+  assert.equal(writes[2].row.bytes, 12_345)                    // the new photo counts toward storage
   assert.equal(writes[0].row.raw_image_url, `https://media.viewora.software/${key}`)
   assert.equal(jobs[0].name, 'tile-scene')
   assert.equal(jobs[0].data.variant, 'replace-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
