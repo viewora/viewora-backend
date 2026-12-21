@@ -6,6 +6,7 @@ import { parseWithSchema } from '../utils/validation.js'
 import { LISTING_SELECT_FRAGMENT, mapListingRow } from '../utils/listingMapper.js'
 import { mergeSceneGroups, publicAerialMaps } from './aerial.js'
 import { mergeScenePlanPins, publicFloorPlans } from './floorPlans.js'
+import { publicMapModel } from './mapModels.js'
 import { publicVehicleSpins } from './vehicleViews.js'
 import { publicJourneys } from './journeys.js'
 import { ownerEntitlements } from '../utils/quotas.js'
@@ -157,8 +158,9 @@ export default async function publicRoutes(fastify: FastifyInstance) {
     const floor_plans = await publicFloorPlans(fastify, params.id)
     if (floor_plans.length) await mergeScenePlanPins(fastify, params.id, formattedData.scenes)
     const journeys = await publicJourneys(fastify, params.id)
+    const map_model = await publicMapModel(fastify, params.id, formattedData.scenes)
     reply.header('X-Cache', 'BYPASS')
-    return reply.send({ tour: { ...formattedData, aerial_maps, floor_plans, journeys } })
+    return reply.send({ tour: { ...formattedData, aerial_maps, floor_plans, journeys, map_model } })
   })
 
   // ── SITEMAP DATA ──────────────────────────────────────────
@@ -481,7 +483,7 @@ export default async function publicRoutes(fastify: FastifyInstance) {
       // after another they cost ~2.5 s per request (a database round trip each);
       // in parallel the slowest one sets the time.
       const spaceId = data.space.id
-      const [galleryRes, ownerRes, aerialMaps, floorPlans, vehicleSpins, journeys, , nadirCover, , viewerOptions] = await Promise.all([
+      const [galleryRes, ownerRes, aerialMaps, floorPlans, vehicleSpins, journeys, , nadirCover, , viewerOptions, , mapModel] = await Promise.all([
         fastify.supabase
           .from('property_media')
           .select('id, public_url, is_primary, sort_order')
@@ -522,6 +524,8 @@ export default async function publicRoutes(fastify: FastifyInstance) {
         readViewerOptions(fastify, spaceId),
         // Single-image versions (panoAssets.ts) — merged onto the scenes; skipped before migration-add-pano-assets.sql.
         mergePanoAssets(fastify.supabase, spaceId, data.scenes),
+        // 3D floor map (map_models) — null when FEATURE_MAP3D is off or before migration-map-models.sql.
+        publicMapModel(fastify, spaceId, data.scenes),
       ])
       attachNadirCover(data.space, nadirCover)
       attachViewerOptions(data.space, viewerOptions)
@@ -548,6 +552,7 @@ export default async function publicRoutes(fastify: FastifyInstance) {
       data.seller = (ownerRow as any)?.profiles ?? null
       data.aerial_maps = aerialMaps
       data.floor_plans = floorPlans
+      data.map_model = mapModel
       data.journeys = journeys
       data.vehicle_spins = vehicleSpins
       // Older app builds read one flat list: give them the first spin.
@@ -576,6 +581,7 @@ export default async function publicRoutes(fastify: FastifyInstance) {
       data.seller = null
       data.aerial_maps = []
       data.floor_plans = []
+      data.map_model = null
     }
 
     // Link-preview details for crawlers (GET /p/:slug/share), refreshed by every visit.

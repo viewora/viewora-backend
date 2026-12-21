@@ -34,6 +34,7 @@ import sceneReplaceRoutes from './routes/sceneReplace.js'
 import hotspotsRoutes from './routes/hotspots.js'
 import aerialRoutes from './routes/aerial.js'
 import floorPlanRoutes from './routes/floorPlans.js'
+import mapModelRoutes from './routes/mapModels.js'
 import mapIntelligenceRoutes from './routes/mapIntelligence.js'
 import journeyRoutes from './routes/journeys.js'
 import spotlightRoutes from './routes/spotlights.js'
@@ -417,6 +418,7 @@ fastify.register(sceneReplaceRoutes)
 fastify.register(hotspotsRoutes)
 fastify.register(aerialRoutes)
 fastify.register(floorPlanRoutes)
+fastify.register(mapModelRoutes)
 fastify.register(mapIntelligenceRoutes)
 fastify.register(journeyRoutes)
 fastify.register(spotlightRoutes)
