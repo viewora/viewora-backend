@@ -857,6 +857,10 @@ DECLARE
   v_allocs JSONB; v_sum BIGINT := 0; v_a JSONB; v_no INTEGER := 0; v_funding TEXT := p ->> 'funding'; v_paid BIGINT;
   v_elevated BOOLEAN := coalesce((p ->> '_elevated')::boolean, false);
 BEGIN
+  -- Only approvers record a claim for someone else; everyone else claims for themselves
+  IF v_funding = 'personal' AND NOT v_elevated THEN
+    p := (p - 'paidByName') || jsonb_build_object('paidByUser', p_actor);
+  END IF;
   SELECT * INTO v_cat FROM fin_accounts WHERE id = (p ->> 'categoryId')::uuid;
   IF NOT FOUND OR v_cat.type <> 'expense' OR v_cat.is_group OR v_cat.status <> 'active' OR v_cat.system_key = 'fx_difference' THEN
     RAISE EXCEPTION 'fin:invalid' USING DETAIL = 'pick an expense category';

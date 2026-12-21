@@ -187,6 +187,12 @@ test('Scenario C: a founder pays a cost personally and is paid back once', async
     const e: any = await c.db.call('fin_expense_save', { title: 'Uber to three site visits', categoryId: transport, amount: 5_000, currency: 'KES',
       incurredOn: '2026-11-10', funding: 'personal', paidByUser: c.sales, projectId: project.id, submit: true }, c.sales)
 
+    // Without approval rights a claim is always for yourself, whatever name is sent
+    const forOther: any = await c.db.call('fin_expense_save', { title: 'Lunch', categoryId: transport, amount: 900, currency: 'KES',
+      incurredOn: '2026-11-10', funding: 'personal', paidByUser: c.fin, paidByName: 'Someone else' }, c.sales)
+    assert.equal(forOther.paid_by_user, c.sales)
+    assert.equal(forOther.paid_by_name, null)
+
     await rejects(c.db.call('fin_expense_decide', { id: e.id, decision: 'approve' }, c.sales), 'self_approval')
     await rejects(c.db.call('fin_expense_settle', { id: e.id, accountId: mpesa }, c.fin), 'invalid', /approved/)
     const d: any = await c.db.call('fin_expense_decide', { id: e.id, decision: 'approve' }, c.fin)
