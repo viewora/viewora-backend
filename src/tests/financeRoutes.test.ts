@@ -178,3 +178,50 @@ test('ledger CSV export', async () => {
     assert.match(lines[1], /^JE-000001,2026-11-01,opening,"Opening balance: Cash, petty",1,/)
   } finally { await f.close(); await pg.close() }
 })
+
+test('team pay over HTTP: people see only their own pay; payouts need confirmation and the right role', async () => {
+  const { pg, f, person, as } = await app()
+  try {
+    const admin = await person('admin', 'Cosmas')
+    const finance = await person('finance', 'Cecilia')
+    const editor = await person('editor', 'Wanjiru')
+    const peter = await person('sales', 'Peter')
+    const viewer = await person('viewer', 'Auditor')
+    const wt = (await pg.query<any>(`SELECT id FROM fin_work_types WHERE code = 'scene_editing'`)).rows[0].id
+    const post = (who: string, url: string, payload: unknown) => f.inject({ method: 'POST', url: `/admin/finance${url}`, headers: as(who), payload: payload as any })
+
+    // Anyone on the team logs their own work; the viewer role cannot
+    const mine = await post(editor, '/work', { workTypeId: wt, description: 'Edit 10 scenes', method: 'per_scene', quantity: 10, rate: 400, currency: 'KES', submit: true })
+    assert.equal(mine.statusCode, 201, mine.body)
+    assert.equal(mine.json().estimated_amount, 4_000)
+    assert.equal((await post(viewer, '/work', { workTypeId: wt, description: 'x', rate: 1, currency: 'KES' })).statusCode, 403)
+    // Others' work and statements stay hidden from non-finance staff
+    const wid = mine.json().id
+    assert.equal((await f.inject({ url: `/admin/finance/work/${wid}`, headers: as(peter) })).statusCode, 404)
+    assert.equal((await f.inject({ url: `/admin/finance/work/${wid}`, headers: as(editor) })).statusCode, 200)
+    const peterList = await f.inject({ url: '/admin/finance/work', headers: as(peter) })
+    assert.equal(peterList.json().total, 0)
+    assert.equal((await f.inject({ url: '/admin/finance/people', headers: as(peter) })).statusCode, 403)
+    const me = await f.inject({ url: '/admin/finance/me/earnings', headers: as(editor) })
+    assert.equal(me.json().person.name, 'Wanjiru')
+    const pid = me.json().person.id
+    assert.equal((await f.inject({ url: `/admin/finance/people/${pid}/statement`, headers: as(peter) })).statusCode, 404)
+    // Only approvers decide, and never on their own work
+    assert.equal((await post(peter, `/work/${wid}/decide`, { decision: 'approve' })).statusCode, 403)
+    assert.equal((await post(finance, `/work/${wid}/decide`, { decision: 'approve' })).json().status, 'approved')
+
+    const mpesa = (await post(admin, '/accounts', { kind: 'money', name: 'M-Pesa', currency: 'KES', moneyKind: 'mpesa' })).json().id
+    assert.equal((await post(editor, '/payouts', { personId: pid, accountId: mpesa, method: 'mpesa', items: [{ type: 'work', id: wid }] })).statusCode, 403)
+    const po = await post(finance, '/payouts', { personId: pid, accountId: mpesa, method: 'mpesa', items: [{ type: 'contribution', id: wid }] })
+    assert.equal(po.statusCode, 201, po.body)
+    assert.equal((await post(admin, `/payouts/${po.json().id}/decide`, { decision: 'approve' })).statusCode, 200)
+    // "Mark paid" without ticking the confirmation is refused before it reaches the ledger
+    assert.equal((await post(finance, `/payouts/${po.json().id}/pay`, { reference: 'SKX1' })).statusCode, 422)
+    const paid = await post(finance, `/payouts/${po.json().id}/pay`, { reference: 'SKX1', confirmed: true })
+    assert.equal(paid.statusCode, 200, paid.body)
+    const csv = await f.inject({ url: '/admin/finance/me/earnings.csv', headers: as(editor) })
+    assert.match(csv.headers['content-type'] as string, /text\/csv/)
+    assert.match(csv.body, /W-0001/)
+    assert.match(csv.body, /PO-0001/)
+  } finally { await f.close(); await pg.close() }
+})

@@ -12,6 +12,7 @@ import { FinError, supabaseFinDb, type FinDb } from '../finance/db.js'
 import { FINANCE_PERMISSIONS, financePermissionsOf, type FinancePermission } from '../finance/permissions.js'
 import { checkFile, FileCheckError, newStorageKey, r2FileStore, type FileStore } from '../finance/files.js'
 import { ledgerCsv } from '../finance/exports.js'
+import { teamRoutes } from './financeTeam.js'
 
 export interface FinanceRouteOptions {
   db?: FinDb
@@ -160,6 +161,9 @@ export default async function financeAdmin(fastify: FastifyInstance, opts: Finan
     return { id: s.id, role: s.inactive ? null : s.role, displayName: s.displayName, permissions: s.inactive ? [] : financePermissionsOf(s.role) }
   })
 
+  // ── Team pay: people, work, payouts, statements (financeTeam.ts) ────────
+  teamRoutes(fastify, { can, need, call, actor, files })
+
   // ── Overview and the quote-engine sync ─────────────────────────────────
   fastify.get('/overview', { preHandler: need('finance:view') }, async (request) =>
     call(request, 'fin_overview', query(schemas.range, request)))
@@ -284,6 +288,12 @@ export default async function financeAdmin(fastify: FastifyInstance, opts: Finan
       if (!mine && !can(request, 'finance:view') && !can(request, 'finance:expenses:approve')) {
         return reply.code(404).send({ code: 'NOT_FOUND', statusMessage: 'File not found.' })
       }
+    } else if (f.entity_type === 'contribution' || f.entity_type === 'payout') {
+      const owner = f.entity_type === 'contribution'
+        ? (await call(request, 'fin_contribution_get', { id: f.entity_id }))?.personUserId
+        : (await call(request, 'fin_payout_get', { id: f.entity_id }))?.personUserId
+      const staffSide = can(request, 'finance:view') || (f.entity_type === 'contribution' && can(request, 'finance:work:manage'))
+      if (!staffSide && owner !== actor(request)) return reply.code(404).send({ code: 'NOT_FOUND', statusMessage: 'File not found.' })
     } else if (!can(request, 'finance:view')) {
       return reply.code(404).send({ code: 'NOT_FOUND', statusMessage: 'File not found.' })
     }

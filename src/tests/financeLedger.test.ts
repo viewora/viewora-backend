@@ -425,17 +425,19 @@ test('migrations roll back cleanly and apply again', async () => {
   const sql = (f: string) => readFileSync(join(dir, f), 'utf8')
   const pg = await freshDb()
   try {
+    await pg.exec(sql('migration-finance-003.down.sql'))
     await pg.exec(sql('migration-finance-002.down.sql'))
     await pg.exec(sql('migration-finance-001.down.sql'))
     const left = (await pg.query<any>(`SELECT (SELECT count(*) FROM pg_proc WHERE proname LIKE 'fin\\_%') AS f,
       (SELECT count(*) FROM pg_tables WHERE tablename LIKE 'fin\\_%') AS t`)).rows[0]
     assert.deepEqual([Number(left.f), Number(left.t)], [0, 0])
     assert.ok((await pg.query(`SELECT 1 FROM qe_jobs LIMIT 1`)), 'quote-engine tables untouched')
-    await pg.exec(sql('migration-finance-001.sql'))
-    await pg.exec(sql('migration-finance-002.sql'))
-    // and running them a second time is harmless
-    await pg.exec(sql('migration-finance-001.sql'))
-    await pg.exec(sql('migration-finance-002.sql'))
+    for (let i = 0; i < 2; i++) {   // and running them a second time is harmless
+      await pg.exec(sql('migration-finance-001.sql'))
+      await pg.exec(sql('migration-finance-002.sql'))
+      await pg.exec(sql('migration-finance-003.sql'))
+    }
+    assert.equal(Number((await pg.query<any>(`SELECT count(*) AS n FROM fin_work_types WHERE code = 'capture'`)).rows[0].n), 1)
     assert.equal(Number((await pg.query<any>(`SELECT count(*) AS n FROM fin_accounts WHERE code = '1110'`)).rows[0].n), 1)
   } finally { await pg.close() }
 })

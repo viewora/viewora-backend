@@ -19,6 +19,10 @@ export type FinancePermission =
   | 'finance:settings'          // approval limits, payment channels, sync start
   | 'finance:export'
   | 'finance:audit'
+  | 'finance:earnings:own'      // see your own pay statement, log your own work
+  | 'finance:work:manage'       // assign and record work for anyone
+  | 'finance:pay:approve'       // approve pay for work, and payouts
+  | 'finance:people:manage'     // finance profiles, kinds of work, default rates
 
 const STAFF: StaffRoleName[] = ['admin', 'operations', 'sales', 'finance', 'capture', 'editor', 'developer']
 
@@ -38,6 +42,10 @@ export const FINANCE_PERMISSIONS: Record<FinancePermission, StaffRoleName[]> = {
   'finance:settings': ['admin'],
   'finance:export': ['admin', 'finance'],
   'finance:audit': ['admin', 'finance'],
+  'finance:earnings:own': STAFF,
+  'finance:work:manage': ['admin', 'finance', 'operations'],
+  'finance:pay:approve': ['admin', 'finance'],
+  'finance:people:manage': ['admin', 'finance'],
 }
 
 export function financePermissionsOf(role: StaffRoleName | null): FinancePermission[] {

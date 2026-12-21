@@ -29,3 +29,26 @@ export async function ledgerCsv(db: FinDb, actor: string, from: string, to: stri
     { key: 'createdAt', label: 'Recorded at' },
   ], rows)
 }
+
+/** One person's statement as CSV: their work, claims, payouts and advances used, by date */
+export function statementCsv(st: any): string {
+  const rows: Record<string, unknown>[] = []
+  for (const c of st.contributions ?? []) rows.push({ date: c.workTo ?? c.assignedOn, type: 'Work', number: c.number, description: c.description,
+    project: c.projectNumber, workType: c.workType, currency: c.currency, earned: c.status === 'approved' ? c.approvedAmount : '',
+    estimated: c.estimatedAmount, paid: c.paid, outstanding: c.outstanding, status: c.payStatus ?? c.status })
+  for (const e of st.claims ?? []) rows.push({ date: e.incurredOn, type: 'Paid back (claim)', number: e.number, description: e.title,
+    currency: e.currency, earned: e.status === 'approved' ? e.amount : '', estimated: e.amount, paid: e.status === 'approved' ? e.amount - e.outstanding : 0,
+    outstanding: e.outstanding, status: e.settled ? 'paid' : e.status })
+  for (const p of st.payouts ?? []) rows.push({ date: p.paidOn ?? p.plannedOn, type: p.advanceAmount === p.amount ? 'Advance' : 'Payout',
+    number: p.number, description: `${p.method}${p.reference ? ` ${p.reference}` : ''}`, currency: p.currency, paid: p.status === 'paid' ? p.amount : '',
+    status: p.status })
+  for (const a of st.advanceUses ?? []) rows.push({ date: a.appliedOn, type: 'Advance set against', number: a.label, currency: a.currency,
+    paid: a.reversed ? '' : a.amount, status: a.reversed ? 'undone' : 'applied' })
+  rows.sort((x, y) => String(y.date ?? '').localeCompare(String(x.date ?? '')))
+  return toCsv([
+    { key: 'date', label: 'Date' }, { key: 'type', label: 'Type' }, { key: 'number', label: 'Number' }, { key: 'description', label: 'Description' },
+    { key: 'project', label: 'Project' }, { key: 'workType', label: 'Work' }, { key: 'currency', label: 'Currency' },
+    { key: 'estimated', label: 'Agreed' }, { key: 'earned', label: 'Approved' }, { key: 'paid', label: 'Paid' },
+    { key: 'outstanding', label: 'Still owed' }, { key: 'status', label: 'Status' },
+  ], rows)
+}

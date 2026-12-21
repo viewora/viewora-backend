@@ -28,7 +28,7 @@ export const QUOTE_MIGRATIONS = [
 ].map(n => `migration-quote-engine-${n}.sql`).concat([
   'migration-staff-roles.sql', 'migration-documents.sql', 'migration-documents-typed.sql', 'migration-document-presets.sql',
 ])
-export const FINANCE_MIGRATIONS = ['migration-finance-001.sql', 'migration-finance-002.sql']
+export const FINANCE_MIGRATIONS = ['migration-finance-001.sql', 'migration-finance-002.sql', 'migration-finance-003.sql']
 
 let template: Promise<File | Blob> | null = null
 

@@ -50,6 +50,25 @@ if (process.env.FINANCE_DEV_EMPTY !== '1') {
   await db.call('fin_expense_save', { title: 'Lunch at client meeting', categoryId: await accountByCode(pg, '5030'), amount: 1_850, currency: 'KES',
     incurredOn: d(2), funding: 'personal', paidByUser: SALES, submit: true }, SALES)
   await db.call('fin_transfer', { fromId: mpesa.id, toId: bank.id, amount: 40_000, fee: 55, date: d(15), reference: 'DEVTRF1' }, FINANCE)
+  // DEV-ONLY team pay: sample rates, work records and one paid payout
+  const wt = async (code: string) => (await pg.query<any>(`SELECT id FROM fin_work_types WHERE code = $1`, [code])).rows[0].id
+  await db.call('fin_rate_card_add', { workTypeId: await wt('capture'), method: 'per_scene', unit: 'scene', rate: 1_500, currency: 'KES', effectiveFrom: d(90) }, ADMIN)
+  await db.call('fin_rate_card_add', { workTypeId: await wt('panorama_editing'), method: 'per_scene', unit: 'scene', rate: 500, currency: 'KES', effectiveFrom: d(90) }, ADMIN)
+  const sales: any = await db.call('fin_person_save', { userId: SALES, kind: 'employee', payMethod: 'mpesa' }, ADMIN)
+  const ext: any = await db.call('fin_person_save', { name: 'Dev freelancer', kind: 'freelancer', payMethod: 'mpesa', payNote: 'Number held by finance' }, ADMIN)
+  const w = async (personId: string, code: string, description: string, quantity: number, extra: Record<string, unknown> = {}) =>
+    db.call('fin_contribution_save', { _elevated: true, personId, workTypeId: await wt(code), description, quantity, projectId: p1, assignedOn: d(20), ...extra }, ADMIN) as Promise<any>
+  const c1 = await w(sales.id, 'capture', 'Capture, 12 scenes', 12, { submit: true, workTo: d(18) })
+  await db.call('fin_contribution_decide', { id: c1.id, decision: 'approve' }, FINANCE)
+  const c2 = await w(ext.id, 'panorama_editing', 'Edit 12 panoramas', 12, { submit: true, workTo: d(16) })
+  await db.call('fin_contribution_decide', { id: c2.id, decision: 'approve' }, FINANCE)
+  const c3 = await w(ext.id, 'panorama_editing', 'Re-edit lobby scenes', 4, { submit: true, workTo: d(5) })
+  await db.call('fin_contribution_decide', { id: c3.id, decision: 'approve' }, FINANCE)
+  await w(ext.id, 'video_editing', 'Walkthrough reel', 1, { method: 'per_video', rate: 3_500, currency: 'KES', submit: true, workTo: d(2) })
+  await w(sales.id, 'site_survey', 'Survey for Dev Apartments B', 1, { method: 'fixed', rate: 2_000, currency: 'KES', agree: true })
+  const po: any = await db.call('fin_payout_create', { personId: ext.id, accountId: mpesa.id, method: 'mpesa', items: [{ type: 'contribution', id: c2.id }] }, FINANCE)
+  await db.call('fin_payout_decide', { id: po.id, decision: 'approve' }, ADMIN)
+  await db.call('fin_payout_pay', { id: po.id, confirmed: true, reference: 'DEVPO1', paidOn: d(10) }, FINANCE)
 }
 
 const app = Fastify({ logger: { level: 'warn' } })
