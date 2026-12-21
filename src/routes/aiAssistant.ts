@@ -375,17 +375,36 @@ export default async function aiAssistantRoutes(fastify: FastifyInstance) {
       .single()
     if (!space) return reply.code(404).send({ statusMessage: 'Space not found.' })
 
-    const { data: scenes } = await fastify.supabase
+    const { data: firstScenes } = await fastify.supabase
       .from('scenes')
       .select('id, name, group_name, thumbnail_url, initial_yaw, initial_pitch')
       .eq('space_id', params.spaceId)
       .eq('status', 'ready')
       .order('order_index', { ascending: true })
       .limit(MAX_SCENES)
-    if (!scenes?.length) return reply.code(400).send({ statusMessage: 'Add at least one ready 360° scene first.' })
+    let scenes = firstScenes ?? []
 
-    const focus = body.sceneId ? scenes.find(s => s.id === body.sceneId) : null
-    if (body.scope !== 'tour' && !focus?.thumbnail_url) return reply.code(400).send({ statusMessage: 'That scene is not ready yet.' })
+    // Scene and area prompts work on one scene. The list above stops at
+    // MAX_SCENES, so a scene further down a big tour must be fetched on its own;
+    // otherwise it looks "not ready" when it is fine.
+    let focus = body.sceneId ? scenes.find(s => s.id === body.sceneId) ?? null : null
+    if (body.scope !== 'tour' && body.sceneId && !focus) {
+      const { data: own } = await fastify.supabase
+        .from('scenes')
+        .select('id, name, group_name, thumbnail_url, initial_yaw, initial_pitch, status')
+        .eq('id', body.sceneId)
+        .eq('space_id', params.spaceId)
+        .maybeSingle()
+      if (!own) return reply.code(404).send({ statusMessage: "That scene isn't in this tour any more. Reload the editor and try again." })
+      if (own.status !== 'ready') return reply.code(400).send({ statusMessage: 'That scene is still being processed. Try again when it has finished.' })
+      const { status: _status, ...row } = own as any
+      focus = row
+      scenes = [...scenes.slice(0, MAX_SCENES - 1), row]
+    }
+    if (!scenes.length) return reply.code(400).send({ statusMessage: 'Add at least one ready 360° scene first.' })
+    if (body.scope !== 'tour' && !focus?.thumbnail_url) {
+      return reply.code(400).send({ statusMessage: "That scene has no preview picture yet, so the AI can't see it. Re-process the scene, then try again." })
+    }
 
     const { data: hotspots } = await fastify.supabase
       .from('hotspots')
