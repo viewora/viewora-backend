@@ -1,4 +1,5 @@
 import { FastifyInstance } from 'fastify'
+import { spaceMapFiles, removeSpaceMapModels } from './mapModels.js'
 import { DeleteObjectsCommand, PutObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { z } from 'zod'
@@ -488,6 +489,8 @@ export default async function (fastify: FastifyInstance) {
       if (!moveErr) handedOver.add(m.id)
     }
     const ownMedia = ((mediaItems ?? []) as any[]).filter(m => !handedOver.has(m.id))
+    // 3D map files: read now, because the rows go with the tour (cascade).
+    const mapFiles = await spaceMapFiles(fastify, id)
 
     // 2. Delete DB record first — if this fails we abort before touching R2.
     // R2 cleanup after a successful DB delete is best-effort; orphan scheduler recovers leftovers.
@@ -545,6 +548,9 @@ export default async function (fastify: FastifyInstance) {
         await fastify.supabase.rpc('decrement_storage_usage', { u_id: userId, bytes: totalSize })
       }
     }
+
+    // 4b. 3D map model files and the storage they used.
+    if (mapFiles.length > 0) await removeSpaceMapModels(fastify, userId, mapFiles)
 
     // Bust billing cache so frontend sees the updated usage count immediately
     if (fastify.redis) {

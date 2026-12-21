@@ -521,3 +521,45 @@ export async function publicMapModel(fastify: FastifyInstance, spaceId: string, 
     doc: publicMapDoc(doc, sceneIds),
   }
 }
+
+// ── Tour deletion ────────────────────────────────────────────────────────────
+// map_models rows go with the tour (ON DELETE CASCADE), but their R2 files and
+// the storage they count against do not. Read the rows BEFORE deleting the tour,
+// then call removeSpaceMapModels after. Errors never block the tour delete
+// (e.g. the table not existing yet): they are logged and skipped.
+export interface SpaceMapFiles { id: string; storage_prefix: string; file_names: string[]; total_bytes: number; status: string }
+
+export async function spaceMapFiles(fastify: FastifyInstance, spaceId: string): Promise<SpaceMapFiles[]> {
+  try {
+    const { data, error } = await fastify.supabase
+      .from('map_models')
+      .select('id, storage_prefix, file_names, total_bytes, status')
+      .eq('space_id', spaceId)
+    if (error) { fastify.log.warn({ error: error.message, spaceId }, 'Could not list 3D maps for tour delete'); return [] }
+    return (data ?? []) as SpaceMapFiles[]
+  } catch (err: any) {
+    fastify.log.warn({ error: err?.message, spaceId }, 'Could not list 3D maps for tour delete')
+    return []
+  }
+}
+
+export async function removeSpaceMapModels(fastify: FastifyInstance, userId: string, rows: SpaceMapFiles[]): Promise<void> {
+  const b = process.env.R2_BUCKET_NAME
+  const keys = rows.flatMap(r => (r.storage_prefix ? (r.file_names ?? []).map(n => ({ Key: r.storage_prefix + n })) : []))
+  if (b && keys.length) {
+    // DeleteObjects takes at most 1000 keys per call.
+    for (let i = 0; i < keys.length; i += 1000) {
+      try {
+        await fastify.s3.send(new DeleteObjectsCommand({ Bucket: b, Delete: { Objects: keys.slice(i, i + 1000), Quiet: true } }))
+      } catch (err: any) {
+        fastify.log.error({ error: err?.message }, 'R2 delete failed for 3D map files during tour deletion')
+      }
+    }
+  }
+  const bytes = rows.filter(r => r.status === 'ready').reduce((a, r) => a + Number(r.total_bytes || 0), 0)
+  if (bytes > 0) {
+    try { await fastify.supabase.rpc('decrement_storage_usage', { u_id: userId, bytes }) } catch (err: any) {
+      fastify.log.error({ error: err?.message }, 'Could not give back 3D map storage after tour deletion')
+    }
+  }
+}

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import Fastify from 'fastify'
 import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, DeleteObjectsCommand } from '@aws-sdk/client-s3'
 
-import mapModelRoutes, { CreateMapUploadBody, contentTypeFor, inspectUploadedModel, publicMapModel } from '../routes/mapModels.js'
+import mapModelRoutes, { CreateMapUploadBody, contentTypeFor, inspectUploadedModel, publicMapModel, spaceMapFiles, removeSpaceMapModels } from '../routes/mapModels.js'
 import { checkGlbBytes, checkGltfJson, cleanBundlePath, readGlbHeader, MAP_MODEL_MAX_TRIANGLES } from '../utils/gltfCheck.js'
 import { MapDoc, migrateMapDoc, unlinkForeignScenes, publicMapDoc } from '../utils/mapDoc.js'
 
@@ -434,4 +434,34 @@ test('a camera view may carry the screen shape it was saved on, within limits', 
   const bad = structuredClone(base) as any
   bad.camera.presets[0].aspect = 40
   assert.equal(MapDoc.safeParse(bad).success, false)
+})
+
+test('deleting a tour removes every 3D map version\'s files and gives the storage back', async () => {
+  process.env.R2_BUCKET_NAME = 'b'
+  const objects = new Map<string, Uint8Array>([
+    ['map_model/s1/v1/lodge.glb', new Uint8Array(10)], ['map_model/s1/v1/_preview.webp', new Uint8Array(2)],
+    ['map_model/s1/v2/lodge.glb', new Uint8Array(10)], ['map_model/s1/v3/x.glb', new Uint8Array(1)],
+    ['map_model/other/v1/keep.glb', new Uint8Array(5)],
+  ])
+  const db = fakeDb({
+    map_models: [
+      { id: 'a', space_id: 's1', storage_prefix: 'map_model/s1/v1/', file_names: ['lodge.glb', '_preview.webp'], total_bytes: 12, status: 'ready' },
+      { id: 'b', space_id: 's1', storage_prefix: 'map_model/s1/v2/', file_names: ['lodge.glb'], total_bytes: 10, status: 'ready' },
+      // never finished: its bytes were never counted, but its file still goes
+      { id: 'c', space_id: 's1', storage_prefix: 'map_model/s1/v3/', file_names: ['x.glb'], total_bytes: 0, status: 'uploading' },
+      { id: 'd', space_id: 'other', storage_prefix: 'map_model/other/v1/', file_names: ['keep.glb'], total_bytes: 5, status: 'ready' },
+    ],
+  })
+  const fastify: any = { supabase: db, s3: fakeS3(objects), log: { warn() {}, error() {} } }
+  const rows = await spaceMapFiles(fastify, 's1')
+  assert.equal(rows.length, 3)
+  await removeSpaceMapModels(fastify, 'user-1', rows)
+  assert.deepEqual([...objects.keys()], ['map_model/other/v1/keep.glb'])
+  assert.deepEqual(db.rpcCalls, [{ name: 'decrement_storage_usage', args: { u_id: 'user-1', bytes: 22 } }])
+})
+
+test('tour delete still works when the 3D map table is missing', async () => {
+  const broken: any = { from: () => ({ select: () => ({ eq: async () => ({ data: null, error: { message: 'relation "map_models" does not exist' } }) }) }) }
+  const fastify: any = { supabase: broken, log: { warn() {}, error() {} } }
+  assert.deepEqual(await spaceMapFiles(fastify, 's1'), [])
 })
