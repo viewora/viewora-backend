@@ -18,7 +18,13 @@ const CreateSceneBodySchema = z.object({
   raw_image_url: z.string().url('Invalid image URL'),
   initial_yaw: z.number().min(-180).max(180).default(0),
   initial_pitch: z.number().min(-90).max(90).default(0),
+  // SHA-256 (hex) of the photo the owner picked, so a re-upload can skip it.
+  source_hash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 })
+
+/** The scenes.source_hash column isn't there yet (migration-scene-source-hash.sql not run). */
+const missingSourceHash = (error: any) =>
+  !!error && /42703|PGRST204|source_hash/i.test(`${error.code ?? ''} ${error.message ?? ''}`)
 
 // Explicit update schema.
 // raw_image_url excluded: changing it without re-tiling corrupts state.
@@ -102,6 +108,41 @@ export default async function scenesRoutes(fastify: FastifyInstance) {
     return reply.send({ scenes: scenes ?? [] })
   })
 
+  // ── WHAT PHOTOS ARE ALREADY SCENES ─────────────────────────
+  // For a re-upload of the same folder: the editor fingerprints each picked
+  // file and skips those already here. Scenes made before fingerprints
+  // existed (source_hash null) are matched by name and file size instead.
+  fastify.get('/spaces/:spaceId/scenes/fingerprints', { preHandler: [fastify.authenticate] }, async (req, reply) => {
+    const userId = (req.user as any).sub
+    const params = parseWithSchema(reply, spaceParamsSchema, (req as any).params)
+    if (!params) return
+
+    const listScenes = (cols: string) => fastify.supabase.from('scenes').select(cols).eq('space_id', params.spaceId)
+    const [{ data: space }, first, { data: media }] = await Promise.all([
+      fastify.supabase.from('properties').select('id').eq('id', params.spaceId).eq('user_id', userId).maybeSingle(),
+      listScenes('id, name, status, raw_image_url, source_hash'),
+      fastify.supabase.from('property_media').select('public_url, file_size_bytes').eq('property_id', params.spaceId).eq('media_type', 'panorama'),
+    ])
+    if (!space) return reply.code(404).send({ statusMessage: 'Space not found' })
+    let { data: scenes, error } = first as { data: any[] | null; error: any }
+    if (missingSourceHash(error)) ({ data: scenes, error } = await listScenes('id, name, status, raw_image_url') as any)
+    if (error) {
+      fastify.log.error(error)
+      return reply.code(500).send({ statusMessage: 'Failed to fetch scenes' })
+    }
+
+    const sizeByUrl = new Map((media ?? []).map((m: any) => [m.public_url, Number(m.file_size_bytes) || null]))
+    return reply.send({
+      scenes: (scenes ?? []).map((s: any) => ({
+        id: s.id,
+        name: s.name,
+        status: s.status,
+        source_hash: s.source_hash ?? null,
+        file_size: sizeByUrl.get(s.raw_image_url) ?? null,
+      })),
+    })
+  })
+
   // ── CREATE SCENE ──────────────────────────────────────────
   fastify.post('/spaces/:spaceId/scenes', { preHandler: [fastify.authenticate] }, async (req, reply) => {
     const userId = (req.user as any).sub
@@ -155,7 +196,8 @@ export default async function scenesRoutes(fastify: FastifyInstance) {
 
     let scene: any
     let insertError: any
-    for (let attempt = 0; attempt < 2; attempt++) {
+    let withHash = !!body.source_hash
+    for (let attempt = 0; attempt < 3; attempt++) {
       const result = await fastify.supabase
         .from('scenes')
         .insert({
@@ -168,11 +210,13 @@ export default async function scenesRoutes(fastify: FastifyInstance) {
           status:        'pending',
           position_x:    orderIndex * 3.0,
           position_y:    0,
+          ...(withHash ? { source_hash: body.source_hash } : {}),
         })
         .select()
         .single()
       scene = result.data
       insertError = result.error
+      if (withHash && missingSourceHash(insertError)) { withHash = false; continue }
       if (!insertError || insertError.code !== '23505') break
       // order_index collision — recalculate and retry
       orderIndex = await getNextOrderIndex()
