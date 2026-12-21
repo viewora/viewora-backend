@@ -10,7 +10,7 @@
 -- `doc` holds the editable state (schema_version, transform, camera presets,
 -- floors, markers). Marker positions are in the model's own local coordinates,
 -- so camera moves and transform changes never move them. The backend validates
--- doc with zod (MapDoc in src/routes/mapModels.ts) and saves it with an
+-- doc with zod (MapDoc in src/utils/mapDoc.ts) and saves it with an
 -- optimistic `revision` check, so two tabs can't overwrite each other silently.
 
 CREATE TABLE IF NOT EXISTS map_models (
