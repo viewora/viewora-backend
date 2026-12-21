@@ -424,3 +424,14 @@ test('publicMapModel: off without the flag, hides hidden/unlinked markers when o
   assert.deepEqual(pub!.doc.markers.map(m => m.id), ['a'])
   delete process.env.FEATURE_MAP3D
 })
+
+test('a camera view may carry the screen shape it was saved on, within limits', () => {
+  const base = { schema_version: 1, camera: { default_preset_id: null, presets: [{ id: 'v1', name: 'Arrival', mode: 'iso', position: [10, 8, 10], target: [0, 0, 0], aspect: 1.6 }] } }
+  assert.equal(MapDoc.parse(base).camera.presets[0].aspect, 1.6)
+  const noAspect = structuredClone(base) as any
+  delete noAspect.camera.presets[0].aspect
+  assert.equal(MapDoc.parse(noAspect).camera.presets[0].aspect, undefined)
+  const bad = structuredClone(base) as any
+  bad.camera.presets[0].aspect = 40
+  assert.equal(MapDoc.safeParse(bad).success, false)
+})

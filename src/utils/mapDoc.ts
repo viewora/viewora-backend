@@ -41,13 +41,15 @@ export const MapCameraPreset = z.object({
   mode: z.enum(['perspective', 'top', 'iso']).default('perspective'),
   position: vec3,
   target: vec3,
+  /** Width ÷ height of the screen it was saved on; narrower screens pull back to keep the same width in view. */
+  aspect: z.number().min(0.2).max(5).optional(),
 })
 
 export const MapFloor = z.object({
   id,
   name: label.min(1),
   order: z.number().int().min(-50).max(200).default(0),
-  // Height band (local units) whose geometry belongs to this floor; null = whole model.
+  // Height band (metres above the model's ground) whose geometry belongs to this floor; null = open-ended.
   y_min: big.nullable().default(null),
   y_max: big.nullable().default(null),
   visible: z.boolean().default(true),
