@@ -56,6 +56,7 @@ export const sidebarConfigSchema = z.object({
     show_floor_tabs: z.boolean(),
     show_counts: z.boolean(),
     show_thumbnails: z.boolean(),
+    show_scene_title: z.boolean().optional(),
     all_label: z.string().trim().min(1).max(40),
     categories: z.array(sidebarCategorySchema).max(200),
   }).strict(),

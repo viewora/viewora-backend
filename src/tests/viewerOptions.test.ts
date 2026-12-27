@@ -99,7 +99,7 @@ test('the branded sidebar: known settings pass, anything else is refused', () =>
     sections: ['logo', 'categories', 'contact'], hidden_sections: ['contact'],
     brand: { show_logo: true, display_name: null, tagline: null, website_url: 'example.com', credit_text: null },
     navigation: {
-      style: 'drilldown', show_search: true, show_floor_tabs: true, show_counts: true, show_thumbnails: false, all_label: 'All areas',
+      style: 'drilldown', show_search: true, show_floor_tabs: true, show_counts: true, show_thumbnails: false, show_scene_title: true, all_label: 'All areas',
       categories: [{ id: 'cat_1', label: 'Outside', parent_id: null, group_name: 'Outside', scene_ids: [SPACE_ID], accent_color: null, default_expanded: true, tags: [] }],
     },
   }

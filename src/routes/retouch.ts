@@ -72,6 +72,8 @@ export default async function retouchRoutes(fastify: FastifyInstance) {
     sessionId: meta.sessionId,
     size:      meta.view.size,
     region:    meta.region,
+    // Where the crop sits, so the editor can show the edit on the 360° view while it saves
+    view:      { yaw: meta.view.yaw, pitch: meta.view.pitch, fovDeg: meta.view.fovDeg },
     step:      meta.steps.length,
     imageUrl:  imageUrl ?? stepUrl(mediaDomain(), meta),
   })
