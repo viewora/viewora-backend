@@ -91,3 +91,22 @@ test('scene viewing limits', () => {
   assert.ok(!viewerOptionsSchema.safeParse({ scene_limits: { 'not-a-uuid': {} } }).success)
   assert.ok(!viewerOptionsSchema.safeParse({ scene_limits: { [id]: { css: 'x' } } }).success)
 })
+
+test('the branded sidebar: known settings pass, anything else is refused', () => {
+  const sidebar = {
+    enabled: true, position: 'right', default_state: 'open', width: 'wide', visitor_can_move: true, remember_visitor_state: false,
+    theme: { bg_color: '#141a21', bg_opacity: 0.86, blur_px: 20, accent_color: '#c59b27', text_color: null, border_radius: 'rounded', logo_backdrop: 'none' },
+    sections: ['logo', 'categories', 'contact'], hidden_sections: ['contact'],
+    brand: { show_logo: true, display_name: null, tagline: null, website_url: 'example.com', credit_text: null },
+    navigation: {
+      style: 'drilldown', show_search: true, show_floor_tabs: true, show_counts: true, show_thumbnails: false, all_label: 'All areas',
+      categories: [{ id: 'cat_1', label: 'Outside', parent_id: null, group_name: 'Outside', scene_ids: [SPACE_ID], accent_color: null, default_expanded: true, tags: [] }],
+    },
+  }
+  const ok = (s: unknown) => viewerOptionsSchema.safeParse({ dock: 'open', sidebar: s }).success
+  assert.equal(ok(sidebar), true)
+  assert.equal(ok(null), true)
+  assert.equal(ok({ ...sidebar, theme: { ...sidebar.theme, bg_color: 'red;}' } }), false)
+  assert.equal(ok({ ...sidebar, sections: ['script'] }), false)
+  assert.equal(ok({ ...sidebar, html: '<b>' }), false)
+})
