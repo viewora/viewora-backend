@@ -138,4 +138,7 @@ test('a door link keeps its traced corners and arrival view, and needs the corne
   assert.equal(HotspotContentSchema.safeParse({ link_style: 'door', points: tri }).success, false)
   assert.equal(HotspotContentSchema.safeParse({ link_style: 'portal', corners: quad }).success, false)
   assert.ok(HotspotContentSchema.safeParse({ link_style: 'interior' }).success)
+  const versions = (names?: string[]) => HotspotContentSchema.safeParse({ link_style: 'versions', versions: names, view: { yaw: 0.1, pitch: 0, zoom: 50 } })
+  assert.deepEqual((versions([' With people ', 'Without people']).data as any).versions, ['With people', 'Without people'])
+  for (const bad of [undefined, ['Day'], ['Day', ' '], ['Day', 'day'], ['Day', 'x'.repeat(21)]]) assert.equal(versions(bad).success, false)
 })

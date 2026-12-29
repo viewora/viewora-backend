@@ -66,7 +66,12 @@ export const HotspotContentSchema = z.object({
   // showroom) instead of a floor chevron; the viewer offers a way back out.
   // 'door': drawn as the door itself (its traced content.corners), walked through;
   // content.view is where the visitor arrives facing in the next room.
-  link_style: z.enum(['interior', 'door']).optional(),
+  // 'versions': the target is this same spot in another version (at night, without
+  // people…); a two-sided switch, never an arrow. content.view faces, there, what
+  // the link sits on here.
+  link_style: z.enum(['interior', 'door', 'versions']).optional(),
+  // link_style 'versions' only: the names of this scene and the target on the switch.
+  versions: z.tuple([shortText(20), shortText(20)]).optional(),
   // scene_link colour: a named swatch (the app maps it to its fill + ink),
   // so a hotspot can't carry arbitrary CSS into the viewer.
   nav_color: z.enum(['red', 'white', 'charcoal', 'blue', 'green', 'amber']).optional(),
@@ -114,6 +119,9 @@ export const HotspotContentSchema = z.object({
 }).refine(c => c.link_style !== 'door' || c.corners?.length === 4, {
   message: 'A door needs its 4 traced corners',
   path: ['corners'],
+}).refine(c => c.link_style !== 'versions' || (!!c.versions && c.versions[0].toLowerCase() !== c.versions[1].toLowerCase()), {
+  message: 'Both versions need a name, and not the same one',
+  path: ['versions'],
 }).refine(c => c.kind !== 'screen' || c.corners?.length === 4, {
   message: 'A screen needs its 4 corners',
   path: ['corners'],
